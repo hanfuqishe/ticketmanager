@@ -87,6 +87,8 @@ public class DatabaseService : IDisposable
             -- 同步去重 / 已关注线索延续判断 的高频等值查询
             CREATE INDEX IF NOT EXISTS IX_Emails_Folder_Uid ON Emails(Folder, Uid);
             CREATE INDEX IF NOT EXISTS IX_Emails_Folder_ZohoMessageId ON Emails(Folder, ZohoMessageId);
+            -- 无 MessageId/Uid 时的内容哈希兜底去重（避免整表扫描）
+            CREATE INDEX IF NOT EXISTS IX_Emails_ContentHash ON Emails(Folder, ContentHash, DateSent);
             CREATE INDEX IF NOT EXISTS IX_Emails_ZohoThreadId ON Emails(ZohoThreadId);
             -- 每个线程首封查询（ORDER BY DateSent）与线索内邮件按时间排序
             CREATE INDEX IF NOT EXISTS IX_Emails_ThreadId_DateSent ON Emails(ThreadId, DateSent);
@@ -103,6 +105,12 @@ public class DatabaseService : IDisposable
                 StatusReason TEXT NOT NULL DEFAULT '',
                 FirstActivity TEXT NOT NULL DEFAULT '',
                 LastActivity TEXT NOT NULL DEFAULT ''
+            );
+
+            -- 英文工单标题 → 中文译名的缓存：同一标题只调一次 AI，加载/同步时直接命中
+            CREATE TABLE IF NOT EXISTS TitleTranslations (
+                Source TEXT PRIMARY KEY,
+                Target TEXT NOT NULL
             );
             """);
 
@@ -395,6 +403,25 @@ public class DatabaseService : IDisposable
         conn.Execute("UPDATE Emails SET Translation = @text WHERE Id = @id", new { id, text });
     }
 
+    /// <summary>读取所有「英文标题 → 中文译名」缓存（加载线索时用于显示中文标题）。</summary>
+    public Dictionary<string, string> LoadTitleTranslations()
+    {
+        using var conn = Open();
+        return conn.Query("SELECT Source, Target FROM TitleTranslations")
+                   .ToDictionary(r => (string)r.Source, r => (string)r.Target);
+    }
+
+    /// <summary>保存一条「英文标题 → 中文译名」缓存（同一标题只调一次 AI）。</summary>
+    public void SaveTitleTranslation(string source, string target)
+    {
+        if (string.IsNullOrWhiteSpace(source) || string.IsNullOrWhiteSpace(target)) return;
+        using var conn = Open();
+        conn.Execute("""
+            INSERT INTO TitleTranslations (Source, Target) VALUES (@source, @target)
+            ON CONFLICT(Source) DO UPDATE SET Target = @target
+            """, new { source, target });
+    }
+
     /// <summary>回写主题解析出的 工单号/产品/客户/故障 字段。</summary>
     public void UpdateEmailMeta(long id, ParsedSubject p)
     {
@@ -413,10 +440,11 @@ public class DatabaseService : IDisposable
     public List<string> GetKnownProducts()
     {
         var set = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var e in LoadEmailsMeta())
+        // 只取 主题 + 已存产品 两列（原先全量搬元数据再内存筛）
+        foreach (var (subject, product) in GetSubjectProducts())
         {
-            var parsed = SubjectParser.Parse(e.Subject);
-            if (parsed != null && parsed.Product.Length > 0 && parsed.Product == e.Product)
+            var parsed = SubjectParser.Parse(subject);
+            if (parsed != null && parsed.Product.Length > 0 && parsed.Product == product)
                 set.Add(parsed.Product);
         }
         return set.ToList();
@@ -427,6 +455,43 @@ public class DatabaseService : IDisposable
     {
         using var conn = Open();
         return conn.Query<string>("SELECT DISTINCT Enterprise FROM Emails WHERE Enterprise <> '' ORDER BY Enterprise").ToList();
+    }
+
+    /// <summary>地址三列（只含收发/抄送，不带正文、主题等大字段）。</summary>
+    public sealed record AddressColumns(string FromAddress, string ToAddresses, string CcAddresses);
+
+    /// <summary>某企业相关邮件的收发/抄送地址（按 Enterprise 过滤，只取三列）：给“客户接口人”候选用，
+    /// 避免把全库邮件的元数据搬进内存再筛（库在长，回复窗口每次都要用）。</summary>
+    public List<AddressColumns> GetEnterpriseAddresses(string enterprise)
+    {
+        if (string.IsNullOrWhiteSpace(enterprise)) return new List<AddressColumns>();
+        using var conn = Open();
+        return conn.Query<AddressColumns>("""
+            SELECT IFNULL(FromAddress,'') AS FromAddress,
+                   IFNULL(ToAddresses,'') AS ToAddresses,
+                   IFNULL(CcAddresses,'') AS CcAddresses
+            FROM Emails WHERE Enterprise = @e COLLATE NOCASE
+            """, new { e = enterprise }).ToList();
+    }
+
+    /// <summary>全库邮件的收发/抄送地址（只取三列）：给“我方同事”候选用。</summary>
+    public List<AddressColumns> GetAllAddressColumns()
+    {
+        using var conn = Open();
+        return conn.Query<AddressColumns>("""
+            SELECT IFNULL(FromAddress,'') AS FromAddress,
+                   IFNULL(ToAddresses,'') AS ToAddresses,
+                   IFNULL(CcAddresses,'') AS CcAddresses
+            FROM Emails
+            """).ToList();
+    }
+
+    /// <summary>主题 + 已存产品（只取两列）：给“产品候选”用（需要重新解析主题里的产品标签）。</summary>
+    public List<(string Subject, string Product)> GetSubjectProducts()
+    {
+        using var conn = Open();
+        return conn.Query<(string Subject, string Product)>(
+            "SELECT IFNULL(Subject,'') AS Subject, Product FROM Emails WHERE Product <> ''").ToList();
     }
 
     /// <summary>手工设置某封邮件及其同线程所有邮件（整棵线程统一）的 产品/客户，使整棵线程归位。</summary>
@@ -638,27 +703,71 @@ public class DatabaseService : IDisposable
         var threadRows = conn.Query("SELECT * FROM Threads").ToList();
         var emailRows = conn.Query("SELECT * FROM Emails WHERE ThreadId > 0").ToList();
         var emails = emailRows.Select(MapEmail).ToList();
+        // 一次性分组，避免每个线程都对全量邮件线性过滤（O(T×E) → O(E)）
+        var emailsByThread = emails.GroupBy(e => e.ThreadId)
+            .ToDictionary(g => g.Key, g => g.OrderBy(e => e.DateSent).ToList());
 
         var threads = new List<TicketThread>();
         foreach (var tr in threadRows)
-        {
-            var tid = (long)tr.Id;
-            threads.Add(new TicketThread
-            {
-                Id = tid,
-                TicketNumber = (string)tr.TicketNumber,
-                Product = (string)tr.Product,
-                Enterprise = (string)tr.Enterprise,
-                Status = (string)tr.Status,
-                StatusSummary = (string)tr.StatusSummary,
-                StatusReason = (string)tr.StatusReason,
-                FirstActivity = ParseDate((string)tr.FirstActivity),
-                LastActivity = ParseDate((string)tr.LastActivity),
-                Emails = emails.Where(e => e.ThreadId == tid).OrderBy(e => e.DateSent).ToList()
-            });
-        }
+            threads.Add(MapThreadHeader(tr, emailsByThread));
         return threads.OrderByDescending(t => t.LastActivity).ToList();
     }
+
+    /// <summary>只加载线索表头（不含邮件），供同步结束刷新时使用：调用方随后自己一次性加载全部邮件，
+    /// 避免 LoadThreads 与 LoadAllEmails 各自把 BodyText 全读一遍。</summary>
+    public List<TicketThread> LoadThreadHeaders()
+    {
+        using var conn = Open();
+        var rows = conn.Query("SELECT * FROM Threads").ToList();
+        var threads = new List<TicketThread>(rows.Count);
+        foreach (var tr in rows)
+            threads.Add(MapThreadHeader(tr, null));
+        return threads.OrderByDescending(t => t.LastActivity).ToList();
+    }
+
+    private static TicketThread MapThreadHeader(dynamic tr, Dictionary<long, List<EmailMessage>>? emailsByThread)
+    {
+        var tid = (long)tr.Id;
+        return new TicketThread
+        {
+            Id = tid,
+            TicketNumber = (string)tr.TicketNumber,
+            Product = (string)tr.Product,
+            Enterprise = (string)tr.Enterprise,
+            Status = (string)tr.Status,
+            StatusSummary = (string)tr.StatusSummary,
+            StatusReason = (string)tr.StatusReason,
+            FirstActivity = ParseDate((string)tr.FirstActivity),
+            LastActivity = ParseDate((string)tr.LastActivity),
+            Emails = emailsByThread != null && emailsByThread.TryGetValue(tid, out var list)
+                ? list
+                : new List<EmailMessage>()
+        };
+    }
+
+    /// <summary>加载某个线索的全部邮件（用于只刷新单个线索的 AI 状态，避免加载整库）。</summary>
+    public List<EmailMessage> LoadEmailsByThreadId(long threadId)
+    {
+        using var conn = Open();
+        return conn.Query("SELECT * FROM Emails WHERE ThreadId = @tid ORDER BY DateSent",
+                new { tid = threadId })
+            .Select(MapEmail).ToList();
+    }
+
+    /// <summary>一次性载入 Zoho 侧已知的线程 Id 与该文件夹已知的 (文件夹, 消息 Id) 键，供同步扫描时在内存里判重，
+    /// 避免为每封列表摘要各查一次 SQLite。</summary>
+    public (HashSet<long> ThreadIds, HashSet<string> MessageKeys) LoadZohoKeys(string folder)
+    {
+        using var conn = Open();
+        var threadIds = new HashSet<long>(conn.Query<long>("SELECT ZohoThreadId FROM Emails WHERE ZohoThreadId > 0"));
+        var keys = new HashSet<string>(conn.Query<string>(
+                "SELECT ZohoMessageId FROM Emails WHERE Folder = @folder AND ZohoMessageId <> ''",
+                new { folder })
+            .Select(id => ZohoKey(folder, id)));
+        return (threadIds, keys);
+    }
+
+    internal static string ZohoKey(string folder, string messageId) => folder + "\u001f" + messageId;
 
     public void UpdateThreadStatus(long threadId, string status, string summary, string reason = "")
     {
@@ -894,7 +1003,12 @@ public class DatabaseService : IDisposable
         {
             return System.Text.Json.JsonSerializer.Deserialize<List<string>>(json) ?? new List<string>();
         }
-        catch { return new List<string>(); }
+        catch (Exception ex)
+        {
+            // 旧数据/手工改库可能留下坏 JSON：按空处理，但必须留痕，便于发现数据损坏
+            App.Log("Database.DeserializeStringList", ex);
+            return new List<string>();
+        }
     }
     private static List<EmailAttachment> DeserializeAttachments(string json)
     {
@@ -903,7 +1017,11 @@ public class DatabaseService : IDisposable
         {
             return System.Text.Json.JsonSerializer.Deserialize<List<EmailAttachment>>(json) ?? new List<EmailAttachment>();
         }
-        catch { return new List<EmailAttachment>(); }
+        catch (Exception ex)
+        {
+            App.Log("Database.DeserializeAttachments", ex);
+            return new List<EmailAttachment>();
+        }
     }
 
     private static DateTimeOffset ParseDate(string s)

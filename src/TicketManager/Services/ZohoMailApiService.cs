@@ -127,12 +127,16 @@ public class ZohoMailApiService
         if (_accessToken != null && DateTime.UtcNow < _accessTokenExpiry.AddMinutes(-2))
             return _accessToken;
 
-        var url = $"{AccountsUrl}/oauth/v2/token?" +
-                  $"refresh_token={Uri.EscapeDataString(_config.ZohoRefreshToken)}" +
-                  $"&grant_type=refresh_token" +
-                  $"&client_id={Uri.EscapeDataString(_config.ZohoClientId)}" +
-                  $"&client_secret={Uri.EscapeDataString(_config.ZohoClientSecret)}";
-        using var resp = await _http.PostAsync(url, null, ct);
+        // 凭据放 POST 表单体，不再拼进 URL（避免 client_secret 出现在 HTTP 日志/代理记录里）
+        var url = $"{AccountsUrl}/oauth/v2/token";
+        using var form = new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["refresh_token"] = _config.ZohoRefreshToken,
+            ["grant_type"] = "refresh_token",
+            ["client_id"] = _config.ZohoClientId,
+            ["client_secret"] = _config.ZohoClientSecret
+        });
+        using var resp = await _http.PostAsync(url, form, ct);
         var json = await resp.Content.ReadAsStringAsync(ct);
         using var doc = JsonDocument.Parse(json);
         if (!doc.RootElement.TryGetProperty("access_token", out var t))

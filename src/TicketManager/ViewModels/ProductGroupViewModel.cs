@@ -1,11 +1,12 @@
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using System.Text;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 
 namespace TicketManager.ViewModels;
 
-public class ProductGroupViewModel
+public class ProductGroupViewModel : ViewModelBase
 {
     /// <summary>产品名（归一化，忽略大小写/空格/连字符）→ 嵌入资源里的 Logo 文件名。</summary>
     private static readonly Dictionary<string, string> LogoMap = new(StringComparer.OrdinalIgnoreCase)
@@ -28,19 +29,23 @@ public class ProductGroupViewModel
     public ProductGroupViewModel(string name)
     {
         Name = name;
+        Threads.CollectionChanged += (_, _) => OnPropertyChanged(nameof(CountText));
         if (LogoMap.TryGetValue(Normalize(name), out var file))
         {
             try
             {
                 ProductLogo = new BitmapImage(new Uri($"pack://application:,,,/Assets/Logos/{file}"));
             }
-            catch
+            catch (Exception ex)
             {
+                // 图标缺失/损坏不影响功能，但留痕便于发现资源打包问题
+                App.Log("ProductLogo", ex);
                 ProductLogo = null;
             }
         }
     }
 
+    /// <summary>该产品下的线索数（集合变化时通知界面刷新）。</summary>
     public string CountText => $"{Threads.Count} 条";
 
     /// <summary>默认展开（按“展开层次”设置，显示产品下的邮件树根）。</summary>

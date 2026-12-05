@@ -253,10 +253,14 @@
                         <CheckBox Content="主题未标注时用 AI 分析产品/客户" IsChecked="{Binding Config.EnableAiMeta}"/>
                     </StackPanel>
 
-                    <StackPanel Grid.Row="5" Grid.Column="1" Orientation="Horizontal" Margin="8,6">
-                        <TextBlock Text="单封邮件发送给 AI 的最大字符数：" VerticalAlignment="Center"/>
-                        <TextBox Text="{Binding Config.MaxBodyChars}" Width="90" Padding="4" Margin="8,0,0,0" VerticalAlignment="Center"/>
-                        <TextBlock Text="（超长正文截断后再发送，避免超出上下文限制）" Foreground="#888" FontSize="11" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                    <StackPanel Grid.Row="5" Grid.Column="1" Margin="8,6">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="单封邮件发送给 AI 的最大字符数：" VerticalAlignment="Center"/>
+                            <TextBox Text="{Binding Config.MaxBodyChars}" Width="90" Padding="4" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                            <TextBlock Text="（超长正文截断后再发送，避免超出上下文限制）" Foreground="#888" FontSize="11" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                        </StackPanel>
+                        <CheckBox Content="自动获取客户 Logo（联网）" IsChecked="{Binding Config.AutoCompanyLogo}" Margin="0,8,0,0"
+                                  ToolTip="根据客户邮箱域名/AI 推断官网域名，下载官网 Logo 并缩放到列表尺寸缓存；下载使用“用于 AI 接口”的代理设置"/>
                     </StackPanel>
 
                     <!-- 通用说明 + 主流提供商一览 -->

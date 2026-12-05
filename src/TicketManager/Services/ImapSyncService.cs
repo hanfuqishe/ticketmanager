@@ -170,7 +170,7 @@ public class ImapSyncService
         void OnCountChanged(object? s, EventArgs e)
         {
             newMail = true;
-            try { doneCts?.Cancel(); } catch (ObjectDisposedException) { }
+            try { doneCts?.Cancel(); } catch (ObjectDisposedException) { /* IDLE 已结束并释放，无需取消：正常竞争 */ }
         }
         folder.CountChanged += OnCountChanged;
 

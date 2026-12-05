@@ -44,6 +44,19 @@ sb.AppendLine("\n=== 仍然单封且无工单号的线索 ===");
 foreach (var t in threads.Where(t => t.TicketNumber.Length == 0 && t.Emails.Count == 1).OrderBy(t => t.Emails[0].DateSent))
     sb.AppendLine($"  {t.Emails[0].DateSent:yyyy-MM-dd} {t.Emails[0].FromAddress,-32} {Cut(t.Emails[0].Subject, 72)}");
 
+// 3) 候选项体检（走 WorkflowService，顺便验证“下沉 SQL”后的运行时行为：Dapper 映射别炸）
+var wf = new WorkflowService(db);
+wf.LoadConfig();
+var products = wf.GetKnownProducts();
+var colleagues = wf.GetColleagueContacts();
+sb.AppendLine($"\n=== 候选项体检 ===\n产品候选 {products.Count} 个：{string.Join("、", products.Take(10))}");
+sb.AppendLine($"我方同事 {colleagues.Count} 个：{string.Join("、", colleagues.Take(8))}");
+foreach (var ent in new[] { "旺旺集团", "瀚宇博德" })
+{
+    var cs = wf.GetCustomerContacts(ent);
+    sb.AppendLine($"客户接口人[{ent}] {cs.Count} 个：{string.Join("、", cs.Take(8))}");
+}
+
 var report = Path.Combine(AppContext.BaseDirectory, "regroup.txt");
 File.WriteAllText(report, sb.ToString(), new UTF8Encoding(false));
 Console.WriteLine($"报告: {report}");

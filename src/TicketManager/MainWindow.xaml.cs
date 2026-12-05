@@ -137,17 +137,33 @@ public partial class MainWindow : Window
         return para;
     }
 
+    /// <summary>正文正则的超时上限（50ms）：超长邮件里回溯型模式宁可放弃匹配，也不能卡住 UI。</summary>
+    private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(50);
+
+    /// <summary>内嵌图片按文件路径缓存（同一封邮件反复选中/滚动时不必重复解码），最多 200 张。</summary>
+    private static readonly Dictionary<string, BitmapImage> ImageCache = new();
+
     /// <summary>加载图片文件为 Image 控件（内嵌图片展示，等比缩放，失败返回 null）。</summary>
     private static Image? TryLoadImage(string path)
     {
         try
         {
-            var bmp = new BitmapImage();
-            bmp.BeginInit();
-            bmp.UriSource = new Uri(path);
-            bmp.CacheOption = BitmapCacheOption.OnLoad;
-            bmp.EndInit();
-            bmp.Freeze();
+            BitmapImage? bmp;
+            lock (ImageCache)
+            {
+                if (!ImageCache.TryGetValue(path, out bmp))
+                {
+                    bmp = new BitmapImage();
+                    bmp.BeginInit();
+                    bmp.UriSource = new Uri(path);
+                    bmp.CacheOption = BitmapCacheOption.OnLoad;
+                    bmp.DecodePixelWidth = 960;   // 只保留显示所需分辨率，避免每张图都按原图解码（几十 MB）
+                    bmp.EndInit();
+                    bmp.Freeze();                 // 跨线程共享/重复使用必须冻结
+                    if (ImageCache.Count > 200) ImageCache.Clear();
+                    ImageCache[path] = bmp;
+                }
+            }
             return new Image
             {
                 Source = bmp,
@@ -157,8 +173,9 @@ public partial class MainWindow : Window
                 Stretch = Stretch.Uniform
             };
         }
-        catch
+        catch (Exception ex)
         {
+            App.Log("InlineImage", ex);
             return null;
         }
     }
@@ -211,7 +228,9 @@ public partial class MainWindow : Window
         };
         foreach (var p in patterns)
         {
-            var m = Regex.Match(body, p);
+            // 超时保护：正文里 `.+?`/`.*?` 这类模式在超长 HTML 上可能回溯爆炸，
+            // 一旦超时就当成“没找到引用”，绝不让它卡住选中/渲染。
+            var m = Regex.Match(body, p, RegexOptions.None, RegexTimeout);
             if (m.Success && (best < 0 || m.Index < best)) best = m.Index;
         }
         return best;
@@ -541,8 +560,10 @@ public partial class MainWindow : Window
         }
         _treeScrollViewer.ScrollChanged += (_, _) => RequestStickyUpdate();
         TreeView.PreviewMouseWheel += TreeView_PreviewMouseWheel;   // 滚轮改为“一格 = 一整行”，避免先冲后回造成的敌闪
-        // 展开/折叠、过滤重建、增量合并都会改变行位置 → 再用 LayoutUpdated 兜底。
-        TreeView.LayoutUpdated += (_, _) => RequestStickyUpdate();
+        // 展开/折叠、过滤重建、增量合并都会改变行位置 → 用容器生成状态兜底。
+        // 不再监听 LayoutUpdated：它每帧都触发，而钉住逻辑自己会调 ScrollToVerticalOffset，
+        // 滚动又触发布局 → 形成 25Hz 的“布局→重算→滚动→布局”反馈环，整棵树每帧都要重新收集行。
+        TreeView.ItemContainerGenerator.StatusChanged += (_, _) => RequestStickyUpdate();
         RequestStickyUpdate();
     }
 
@@ -701,7 +722,8 @@ public partial class MainWindow : Window
         if (haveShift)
         {
             double target = offset + shift;
-            if (Math.Abs(shift) > 0.01 && target >= 0 && target <= sv.ScrollableHeight)
+            // 阈值放宽到 0.5px：亚像素级的“对齐”没有视觉收益，却会反复触发滚动→布局→重算
+            if (Math.Abs(shift) > 0.5 && target >= 0 && target <= sv.ScrollableHeight)
             {
                 sv.ScrollToVerticalOffset(target);
                 // 本帧还没重新布局，先把收集到的行整体平移，浮层位置当帧就是对的
@@ -963,9 +985,10 @@ public partial class MainWindow : Window
                 }));
             }));
         }
-        catch
+        catch (Exception ex)
         {
             Mouse.OverrideCursor = null;
+            App.Log("SetExpandDepth", ex);   // 展开层次失败：日志留痕，光标保持可用
         }
     }
 
@@ -994,6 +1017,7 @@ public partial class MainWindow : Window
     private void ContextMenu_Opened(object sender, RoutedEventArgs e)
     {
         if (sender is not ContextMenu menu || menu.DataContext is not EmailNodeViewModel ev) return;
+        ResetContextMenuState(menu);
         // 星标菜单项文字随当前状态切换（根与非根都适用）
         if (menu.FindName("StarMenuItem") is MenuItem starMi)
             starMi.Header = ev.IsStarred ? "取消星标" : "星标";
@@ -1025,12 +1049,14 @@ public partial class MainWindow : Window
             if (reason != null) _vm.StatusText = $"[上传日志] {reason}"; // 诊断：置灰时在状态栏提示原因
         }
         // 子邮件 或 已忽略邮件：只保留通用项（回复此邮件/复制工单号/星标/上传日志/忽略，前 5 项），
-        // 其余线索级项（设置状态/全部已读/设置产品客户/清空元数据）直接移除。
+        // 其余线索级项（设置状态/全部已读/设置产品客户/清空元数据）隐藏。
         // 已忽略邮件不属于任何线索，线索级操作无意义。
+        // 注意：ContextMenu 实例会被虚拟化容器复用，不能 Remove（会被永久删掉），每次打开先由
+        // ResetContextMenuState 统一复位可见性，这里只做 Collapsed。
         if (!ev.IsRoot || ev.IsIgnored)
         {
-            var toRemove = menu.Items.Cast<object>().Skip(5).ToList();
-            foreach (var it in toRemove) menu.Items.Remove(it);
+            foreach (var it in menu.Items.Cast<object>().Skip(5))
+                if (it is System.Windows.FrameworkElement fe) fe.Visibility = Visibility.Collapsed;
             return;
         }
         // 目标集合：右键线索在 Ctrl/Shift 选中集内 → 应用到整个选中集；否则仅当前线索
@@ -1049,6 +1075,30 @@ public partial class MainWindow : Window
 
     private static MenuItem? FindMenuItem(ItemsControl parent, string header) =>
         parent.Items.OfType<MenuItem>().FirstOrDefault(m => (string?)m.Header == header);
+
+    /// <summary>右键菜单会被虚拟化容器复用：每次打开先把上一次的隐藏/置灰状态全部复位，
+    /// 否则子邮件上隐藏过的线索级菜单项会在根邮件上永久消失、置灰过的“设置状态”会一直点不了。</summary>
+    private static void ResetContextMenuState(ContextMenu menu)
+    {
+        foreach (var item in menu.Items)
+        {
+            if (item is not System.Windows.FrameworkElement fe) continue;
+            fe.Visibility = Visibility.Visible;
+            if (fe is MenuItem mi)
+            {
+                mi.IsEnabled = true;
+                mi.ToolTip = null;
+                if (string.Equals((string?)mi.Header, "设置状态", StringComparison.Ordinal))
+                    foreach (var sub in mi.Items.OfType<MenuItem>())
+                    {
+                        if (string.Equals((string?)sub.Header, "✍ 手工输入…", StringComparison.Ordinal)) continue;
+                        sub.IsEnabled = true;
+                        sub.ToolTip = null;
+                    }
+                if (string.Equals((string?)mi.Header, "上传日志", StringComparison.Ordinal)) mi.ToolTip = null;
+            }
+        }
+    }
 
     /// <summary>无工单号线索：禁用“设置状态”子菜单下除 AI 总结外的状态项（AI 总结与忽略仍可用）。</summary>
     private static void DisableManualStatusItems(ContextMenu menu)
@@ -1226,11 +1276,21 @@ public partial class MainWindow : Window
 
 
 
-    private void ClearMeta_Click(object sender, RoutedEventArgs e)
+    private async void ClearMeta_Click(object sender, RoutedEventArgs e)
     {
         if ((sender as MenuItem)?.Tag is not EmailNodeViewModel ev) return;
-        App.Workflow.SetEmailMeta(ev.Email.Id, "", "");
-        ReloadPreservingExpansion();
+        var emailId = ev.Email.Id;
+        // SetEmailMeta 会重建线索并写库（几百毫秒到数秒），放后台线程，避免右键菜单点完界面僵住。
+        try
+        {
+            await Task.Run(() => App.Workflow.SetEmailMeta(emailId, "", ""));
+            ReloadPreservingExpansion();
+        }
+        catch (Exception ex)
+        {
+            App.Log("ClearMeta", ex);
+            MessageBox.Show(this, $"清除元数据失败：{ex.Message}", "清空元数据", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
     }
 
     private void SetStatus_Click(object sender, RoutedEventArgs e)
@@ -1247,20 +1307,20 @@ public partial class MainWindow : Window
     }
 
     /// <summary>导出右键范围（客户/产品）内的所有线索为 CSV：工单号/名称/客户/产品/开始时间/最后更新/AI状态/AI详情。</summary>
-    private void ExportCsv_Click(object sender, RoutedEventArgs e)
+    private async void ExportCsv_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not MenuItem mi) return;
         var threads = CollectScopeThreads(mi.Tag, out var scopeName);
         if (threads == null) return;
-        ExportCsvCore(threads, scopeName);
+        await ExportCsvCoreAsync(threads, scopeName);
     }
 
     /// <summary>主菜单：按当前选中范围（客户/产品）导出线索为 CSV，无选中则全部。</summary>
-    private void ExportAllCsv_Click(object sender, RoutedEventArgs e)
-        => ExportCsvCore(ResolveExportScope(out var scopeName), scopeName);
+    private async void ExportAllCsv_Click(object sender, RoutedEventArgs e)
+        => await ExportCsvCoreAsync(ResolveExportScope(out var scopeName), scopeName);
 
-    /// <summary>CSV 导出主体：对话框 + 写文件 + 完成提示。</summary>
-    private void ExportCsvCore(List<TicketThread> threads, string scopeName)
+    /// <summary>CSV 导出主体：对话框 + 写文件 + 完成提示。写盘放后台线程，期间窗口显示等待光标。</summary>
+    private async Task ExportCsvCoreAsync(List<TicketThread> threads, string scopeName)
     {
         if (threads.Count == 0)
         {
@@ -1276,16 +1336,24 @@ public partial class MainWindow : Window
         };
         if (dlg.ShowDialog(this) != true) return;
 
+        var previousCursor = Cursor;
+        Cursor = Cursors.Wait;
+        IsEnabled = false;
         try
         {
             // 文件写入交给 ExportService（与 Excel 导出共用表头/取值）；写完后才弹提示
-            ExportService.WriteCsv(threads, dlg.FileName);
+            await Task.Run(() => ExportService.WriteCsv(threads, dlg.FileName));
             ShowExportComplete(dlg.FileName, threads.Count);
         }
         catch (Exception ex)
         {
             App.Log("ExportCsv", ex);
             MessageBox.Show(this, $"导出失败：{ex.Message}", "导出 CSV", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            IsEnabled = true;
+            Cursor = previousCursor;
         }
     }
 
@@ -1357,20 +1425,20 @@ public partial class MainWindow : Window
     }
 
     /// <summary>导出右键范围（客户/产品）内的所有线索为 Excel，按状态给整行着色。</summary>
-    private void ExportExcel_Click(object sender, RoutedEventArgs e)
+    private async void ExportExcel_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not MenuItem mi) return;
         var threads = CollectScopeThreads(mi.Tag, out var scopeName);
         if (threads == null) return;
-        ExportExcelCore(threads, scopeName);
+        await ExportExcelCoreAsync(threads, scopeName);
     }
 
     /// <summary>主菜单：按当前选中范围（客户/产品）导出线索为 Excel，无选中则全部。</summary>
-    private void ExportAllExcel_Click(object sender, RoutedEventArgs e)
-        => ExportExcelCore(ResolveExportScope(out var scopeName), scopeName);
+    private async void ExportAllExcel_Click(object sender, RoutedEventArgs e)
+        => await ExportExcelCoreAsync(ResolveExportScope(out var scopeName), scopeName);
 
-    /// <summary>Excel 导出主体：对话框 + 写 xlsx（按状态整行着色）+ 完成提示。</summary>
-    private void ExportExcelCore(List<TicketThread> threads, string scopeName)
+    /// <summary>Excel 导出主体：对话框 + 写 xlsx（按状态整行着色）+ 完成提示；写盘放后台线程。</summary>
+    private async Task ExportExcelCoreAsync(List<TicketThread> threads, string scopeName)
     {
         if (threads.Count == 0)
         {
@@ -1386,15 +1454,23 @@ public partial class MainWindow : Window
         };
         if (dlg.ShowDialog(this) != true) return;
 
+        var previousCursor = Cursor;
+        Cursor = Cursors.Wait;
+        IsEnabled = false;
         try
         {
-            ExportService.WriteExcel(threads, dlg.FileName);
+            await Task.Run(() => ExportService.WriteExcel(threads, dlg.FileName));
             ShowExportComplete(dlg.FileName, threads.Count);
         }
         catch (Exception ex)
         {
             App.Log("ExportExcel", ex);
             MessageBox.Show(this, $"导出失败：{ex.Message}", "导出 Excel", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            IsEnabled = true;
+            Cursor = previousCursor;
         }
     }
 
@@ -1770,6 +1846,14 @@ public partial class MainWindow : Window
     private static bool IsCustomerAllClosed(CustomerGroupViewModel c)
         => c.Products.Count > 0 && c.Products.All(IsProductAllClosed);
 
+    /// <summary>企业行右键“重新获取 Logo”：忽略失败缓存，重新联网按域名抓取该客户的 Logo。</summary>
+    private void RefreshCompanyLogo_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not MenuItem mi || mi.Tag is not CustomerGroupViewModel cust) return;
+        _vm.RefreshCompanyLogos(force: true, onlyCompany: cust.Name);
+        _vm.StatusText = $"正在联网获取「{cust.Name}」的 Logo…";
+    }
+
     /// <summary>企业行右键“重命名企业”：先让 AI 推断正式名称候选供选择，再把该企业下所有线索的企业名称改为新名称（产品不变）。</summary>
     private async void RenameEnterprise_Click(object sender, RoutedEventArgs e)
     {
@@ -1961,8 +2045,17 @@ public partial class MainWindow : Window
             _vm.StatusText = "该线索没有工单号";
             return;
         }
-        Clipboard.SetText(ticket);
-        _vm.StatusText = $"已复制工单号：{ticket}";
+        // 剪贴板可能被其它进程独占，SetText 会抛 COMException；失败时提示而不是让右键菜单崩掉
+        try
+        {
+            Clipboard.SetText(ticket);
+            _vm.StatusText = $"已复制工单号：{ticket}";
+        }
+        catch (Exception ex)
+        {
+            App.Log("CopyTicket", ex);
+            _vm.StatusText = "复制失败：剪贴板被其它程序占用，请重试";
+        }
     }
 
     /// <summary>右键“上传日志”：打开客服的上传日志链接（代入客服邮箱与工单号），

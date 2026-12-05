@@ -56,7 +56,7 @@ public class DeepSeekService : IDisposable
     public string? LastError { get; private set; }
 
     /// <summary>为单封邮件生成一句话标题。失败返回 null。</summary>
-    public async Task<string?> SummarizeTitleAsync(EmailMessage email)
+    public async Task<string?> SummarizeTitleAsync(EmailMessage email, CancellationToken ct = default)
     {
         if (!Configured) return null;
         const string systemPrompt =
@@ -70,7 +70,7 @@ public class DeepSeekService : IDisposable
         userContent.AppendLine("【正文】");
         userContent.AppendLine(Truncate(email.BodyText, _config.MaxBodyChars));
 
-        return await ChatAsync(systemPrompt, userContent.ToString(), maxTokens: 64);
+        return await ChatAsync(systemPrompt, userContent.ToString(), maxTokens: 64, ct);
     }
 
     /// <summary>
@@ -81,7 +81,8 @@ public class DeepSeekService : IDisposable
     public async Task<(string Status, string Summary)?> SummarizeThreadAsync(
         TicketThread thread,
         IReadOnlyList<EmailMessage>? focusEmails = null,
-        string? previousSummary = null)
+        string? previousSummary = null,
+        CancellationToken ct = default)
     {
         if (!Configured) return null;
         const string systemPrompt =
@@ -124,7 +125,7 @@ public class DeepSeekService : IDisposable
             userContent.AppendLine(Truncate(e.BodyText, _config.MaxBodyChars / 4));
         }
 
-        var resp = await ChatAsync(systemPrompt, userContent.ToString(), maxTokens: 256);
+        var resp = await ChatAsync(systemPrompt, userContent.ToString(), maxTokens: 256, ct);
         if (string.IsNullOrWhiteSpace(resp)) return null;
 
         var status = "";
@@ -215,7 +216,7 @@ public class DeepSeekService : IDisposable
     /// 主题未按约定标注 产品/客户 时，用 AI 从主题与邮箱地址中分析提取。
     /// 返回 (产品, 客户)，无法确定则为空串；两者都空返回 null。
     /// </summary>
-    public async Task<(string Product, string Enterprise)?> ExtractMetaAsync(EmailMessage email)
+    public async Task<(string Product, string Enterprise)?> ExtractMetaAsync(EmailMessage email, CancellationToken ct = default)
     {
         if (!Configured) return null;
         const string systemPrompt =
@@ -234,7 +235,7 @@ public class DeepSeekService : IDisposable
         userContent.AppendLine($"【收件人】{email.ToAddresses}");
         userContent.AppendLine($"【抄送】{email.CcAddresses}");
 
-        var resp = await ChatAsync(systemPrompt, userContent.ToString(), maxTokens: 100);
+        var resp = await ChatAsync(systemPrompt, userContent.ToString(), maxTokens: 100, ct);
         if (string.IsNullOrWhiteSpace(resp)) return null;
 
         string product = "", enterprise = "";
@@ -248,30 +249,42 @@ public class DeepSeekService : IDisposable
         return (SubjectParser.NormalizeProduct(product), enterprise);
     }
 
+    /// <summary>把英文工单主题翻译成简体中文（标题很短，用小 token 上限）。失败返回 null。</summary>
+    public async Task<string?> TranslateSubjectAsync(string title, CancellationToken ct = default)
+    {
+        if (!Configured || string.IsNullOrWhiteSpace(title)) return null;
+        const string systemPrompt =
+            "你是一名专业的技术支持工程师。请把下面的英文工单标题翻译成简体中文，只输出一行译文。" +
+            "保留产品名、技术名词、缩写与版本号（如 EC、Endpoint Central、macOS、API、MDM、Patch Manager、WorkBuddy 等）的通用写法，" +
+            "不要添加引号、编号、前缀或任何解释。";
+        var resp = await ChatAsync(systemPrompt, Truncate(title, 300), maxTokens: 80, ct);
+        return string.IsNullOrWhiteSpace(resp) ? null : resp.Trim();
+    }
+
     /// <summary>把英文邮件正文翻译成简体中文。失败返回 null。</summary>
-    public async Task<string?> TranslateTextAsync(string text)
+    public async Task<string?> TranslateTextAsync(string text, CancellationToken ct = default)
     {
         if (!Configured || string.IsNullOrWhiteSpace(text)) return null;
         const string systemPrompt =
             "你是一名专业的中英技术翻译。请把下面的英文邮件正文翻译成简体中文。" +
             "保留原文的分段与换行结构，不要添加任何解释、前缀或标注。只输出译文。";
         var userContent = Truncate(text, _config.MaxBodyChars);
-        return await ChatAsync(systemPrompt, userContent, maxTokens: 1024);
+        return await ChatAsync(systemPrompt, userContent, maxTokens: 1024, ct);
     }
 
     /// <summary>把中文/混合文本翻译成英文（回复邮件用）。失败返回 null。</summary>
-    public async Task<string?> TranslateToEnglishAsync(string text)
+    public async Task<string?> TranslateToEnglishAsync(string text, CancellationToken ct = default)
     {
         if (!Configured || string.IsNullOrWhiteSpace(text)) return null;
         const string systemPrompt =
             "你是一名专业的中英技术翻译。请把下面的文本翻译成英文，用于回复技术支持邮件。" +
             "保留分段与换行结构，语气专业礼貌，不要添加任何解释、前缀或标注。只输出译文。";
         var userContent = Truncate(text, _config.MaxBodyChars);
-        return await ChatAsync(systemPrompt, userContent, maxTokens: 1024);
+        return await ChatAsync(systemPrompt, userContent, maxTokens: 1024, ct);
     }
 
     /// <summary>根据当前企业名（可能是简称/拼音/英文）及相关的邮箱域名，用 AI 推断可能对应的正式中文名称列表；失败返回 null。</summary>
-    public async Task<List<string>?> SuggestEnterpriseNamesAsync(string enterpriseName, IReadOnlyList<string>? relatedDomains = null)
+    public async Task<List<string>?> SuggestEnterpriseNamesAsync(string enterpriseName, IReadOnlyList<string>? relatedDomains = null, CancellationToken ct = default)
     {
         if (!Configured || string.IsNullOrWhiteSpace(enterpriseName)) return null;
         const string systemPrompt =
@@ -282,7 +295,7 @@ public class DeepSeekService : IDisposable
         var user = $"当前企业名称：{enterpriseName}";
         if (relatedDomains is { Count: > 0 })
             user += "\n该企业相关的邮箱域名（可辅助判断）：" + string.Join("、", relatedDomains);
-        var resp = await ChatAsync(systemPrompt, user, maxTokens: 128);
+        var resp = await ChatAsync(systemPrompt, user, maxTokens: 128, ct);
         if (string.IsNullOrWhiteSpace(resp)) return null;
         var list = resp.Split('\n')
             .Select(l => l.Trim().Trim('、', '，', ',', '.', '。', ' ', '\t', '"', '“', '”', '[', ']', '1', '2', '3', '4', '5'))
@@ -292,10 +305,35 @@ public class DeepSeekService : IDisposable
         return list.Count > 0 ? list : null;
     }
 
-    private async Task<string?> ChatAsync(string systemPrompt, string userContent, int maxTokens)
+    /// <summary>根据公司名与已知邮箱域名，推断该公司官方网站的主域名（用于抓取公司 Logo）；失败返回 null。</summary>
+    public async Task<string?> SuggestCompanyDomainAsync(string companyName, IReadOnlyList<string>? relatedDomains = null, CancellationToken ct = default)
+    {
+        if (!Configured || string.IsNullOrWhiteSpace(companyName)) return null;
+        const string systemPrompt =
+            "你是企业官网域名推断助手。用户会给你一个公司名称（可能是中文名、简称、拼音、英文名或口语叫法），" +
+            "可能附带该公司相关的邮箱域名。请判断它最可能对应的官方网站主域名。" +
+            "注意：邮箱域名可能是邮件客服/通知系统代发的（如 zohocorp.com、manageengine.com、qq.com），不代表该公司官网，公司名称才是主要依据。" +
+            "只输出一个域名，例如 want-want.com；不要输出协议、www、路径，不要引号，不要编号，不要解释。" +
+            "如果完全无法判断，只输出 NONE。";
+        var user = $"公司名称：{companyName}";
+        if (relatedDomains is { Count: > 0 })
+            user += "\n已知邮箱域名（仅供辅助判断，可能是公共邮箱或客服系统自动发送的域名）：" + string.Join("、", relatedDomains.Take(5));
+        var resp = await ChatAsync(systemPrompt, user, maxTokens: 32, ct);
+        if (string.IsNullOrWhiteSpace(resp)) return null;
+
+        var text = resp.Trim().Trim('"', '“', '”', '\'', '`', '。', '.', ' ');
+        if (text.Length == 0 || text.Equals("NONE", StringComparison.OrdinalIgnoreCase)) return null;
+        text = text.Replace("https://", "").Replace("http://", "");
+        var slash = text.IndexOf('/');
+        if (slash >= 0) text = text[..slash];
+        if (text.StartsWith("www.", StringComparison.OrdinalIgnoreCase)) text = text[4..];
+        return text.Contains('.') && !text.Contains(' ') ? text.ToLowerInvariant() : null;
+    }
+
+    private async Task<string?> ChatAsync(string systemPrompt, string userContent, int maxTokens, CancellationToken ct = default)
     {
         if (!Configured) return null;
-        await _gate.WaitAsync();
+        await _gate.WaitAsync(ct);
         try
         {
             var payload = new
@@ -314,9 +352,9 @@ public class DeepSeekService : IDisposable
             using var request = new HttpRequestMessage(HttpMethod.Post, url);
             request.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
 
-            using var resp = await _http.SendAsync(request);
+            using var resp = await _http.SendAsync(request, ct);
             resp.EnsureSuccessStatusCode();
-            var json = await resp.Content.ReadAsStringAsync();
+            var json = await resp.Content.ReadAsStringAsync(ct);
 
             using var doc = JsonDocument.Parse(json);
             if (doc.RootElement.TryGetProperty("choices", out var choices) && choices.GetArrayLength() > 0)

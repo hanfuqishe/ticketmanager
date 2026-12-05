@@ -1,6 +1,15 @@
 # TicketManager 任务清单
 
 ## 已完成（归档）
+- ✅ 「日志已上传」类线索的英文真实标题自动翻成中文：`WorkflowService.TranslateNoticeTitlesAsync`
+    （首封为回执的线索按主题规则/回执正文定出真实标题，英文则调 AI 翻译并回写首封 AiTitle），
+    新增 `TitleTranslations` 表缓存“英文标题→中文译名”，同一标题只调一次 AI；加载路径 `ApplyNoticeTitles`
+    命中缓存直接显示中文。无新邮件时也会补翻旧数据。验证：全库 249 条线索首封标题已无纯英文，工单 9634043 显示
+    「问题 - 旺旺 – EC 升级后 macOS 27 上的应用程序黑名单先决条件问题」；版本 1.0.18 已打包安装。
+- ✅ 日志上传类工单的标题：前 1、2 封只是「Your file has been uploaded successfully」「File uploaded by customer」
+    「日志已上传」等上传回执时，标题改用线程里第一封非回执邮件（通常是第一封 Re）的主题；`SubjectParser.IsAutoNotice`
+    增补中英文上传回执判据并整句锚定（避免把「日志上传失败，提示权限不足」误判成回执）。验证：工单 9634043、9480618
+    已显示真实英文主题；全库 249 条线索中首封为回执 121 条，定出真实标题 119 条。
 - ✅ 回复邮件功能：指定客服 / 客户接口人 为主收件人（另一方自动抄送）；引用只带邮件头部；
     一键把正文与标题翻译为英文；窗口与提新工单统一风格。
 - ✅ 树过滤：仅显示打开的工单（隐藏 已解决/已完成/已关闭/合并或拆分为其他工单）；
@@ -61,6 +70,11 @@
     `ThreadBuilder.PickKnownTicketInSubject` 归回对应工单（只在数字是真实工单号且唯一时命中）。
     回归/维护工具：`tools/RegroupProbe`（默认演练，`--apply` 才重建真库）、`tools/MailProbe`（查邮箱某天/某主题，
     标出本地库有没有，用来定位"为什么某封没入库"）。
+- ✅ 候选项查询下沉 SQL：`GetCustomerContacts`/`GetColleagueContacts`/`GetKnownProducts` 不再每次全量
+    `LoadEmailsMeta()` 搬元数据，改为窄列查询（`GetEnterpriseAddresses` / `GetAllAddressColumns` / `GetSubjectProducts`，
+    企业名用 `COLLATE NOCASE` 匹配）；站点体检（RegroupProbe）实测：产品 7、我方同事 13、旺旺集团接口人 6、瀚宇博德 3。
+- ✅ 空 catch 清零并留痕/注明：`SetExpandDepth_Click` 的 catch 补 `App.Log`；IDLE 取消（ObjectDisposedException）、
+    停止自动收取（OperationCanceledException）两处属正常控制流，补注释说明。
 
 ### 交互/视觉修复（本轮）
 - ✅ 取消工单后列表不再“复活”：MergeThreads 记录 removedByFilter（过滤隐藏的线索不再被 _threads 旧数据补回）。
@@ -97,7 +111,6 @@
 ## 待办 / 可继续优化
 1. 巨型类继续拆分：WorkflowService（~1500 行）/MainViewModel（~1700 行）仍偏大，
    → 继续按 同步 / 发信 / 联系人 拆成独立服务，UI 业务逻辑逐步下沉 VM。
-2. 按需查询仍偏“全表”：GetCustomerContacts/GetColleagueContacts/GetKnownProducts 每次全量
-   LoadEmailsMeta 后在内存筛选，可下沉为 SQL（DISTINCT / LIKE 过滤）。
-3. MainViewModel 里 SyncAsync 的“同步开始/完成/finally”属于人工埋点日志，量大时可降级为调试开关。
+2. MainViewModel 里 SyncAsync 的“同步开始/完成/finally”属于人工埋点日志，量大时可降级为调试开关
+   （目前每次同步 3 行，尚无压力）。
 

@@ -32,7 +32,11 @@ public static class InlineImageStorage
             {
                 File.WriteAllBytes(Path.Combine(dir, email.InlineImages[i]), email.InlineImageBytes[i]);
             }
-            catch { /* 单张失败不影响其余 */ }
+            catch (Exception ex)
+            {
+                // 单张失败不影响其余，但落盘失败会导致正文图裂开，需留痕
+                App.Log("InlineImageStorage.Save", ex);
+            }
         }
         email.InlineImageBytes = null; // 落盘后释放内存
     }

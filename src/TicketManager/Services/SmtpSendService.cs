@@ -28,8 +28,10 @@ public class SmtpSendService
             await client.ConnectAsync(_config.SmtpHost, _config.SmtpPort, SocketOptions(), ct);
             if (ResolveUsername().Length > 0)
                 await client.AuthenticateAsync(ResolveUsername(), ResolvePassword(), ct);
+            // 认证机制要在断开前读取：Disconnect 后 MailKit 会清空该集合
+            var mechanisms = client.AuthenticationMechanisms.Count;
             await client.DisconnectAsync(true, ct);
-            return (true, $"✅ SMTP 连接成功：{_config.SmtpHost}:{_config.SmtpPort}（认证机制 {client.AuthenticationMechanisms.Count} 种）");
+            return (true, $"✅ SMTP 连接成功：{_config.SmtpHost}:{_config.SmtpPort}（认证机制 {mechanisms} 种）");
         }
         catch (AuthenticationException)
         {
@@ -61,8 +63,16 @@ public class SmtpSendService
 
             var builder = new BodyBuilder { HtmlBody = htmlBody ?? "" };
             if (attachmentPaths != null)
-                foreach (var p in attachmentPaths.Where(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p)))
+            {
+                // 附件路径不存在时明确报错，不能静默丢附件（原先前端会以为附件已发送）
+                var missing = attachmentPaths
+                    .Where(p => !string.IsNullOrWhiteSpace(p) && !File.Exists(p))
+                    .ToList();
+                if (missing.Count > 0)
+                    return (false, $"附件不存在，已取消发送：{string.Join("；", missing.Select(p => Path.GetFileName(p)))}");
+                foreach (var p in attachmentPaths.Where(p => !string.IsNullOrWhiteSpace(p)))
                     builder.Attachments.Add(p);
+            }
             msg.Body = builder.ToMessageBody();
 
             using var client = CreateClient();

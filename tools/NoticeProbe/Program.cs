@@ -25,6 +25,10 @@ string[] notices =
     "回复：[##305932##] ，你的工单已关闭，请确认",
     "[##8324026##] Your ticket has been created",
     "答复：[## 314971 ##] 我们已收到您的工单，将很快为您处理",
+    "Your file has been uploaded successfully",
+    "[##9634043##] File uploaded by customer",
+    "日志已上传",
+    "客户已上传日志文件",
 };
 string[] realTitles =
 {
@@ -34,6 +38,8 @@ string[] realTitles =
     "回复：[## 9089489 ##] [旺旺集团][EC]Windows终端在安装了代理之后1分钟自动重启",
     "工单创建失败，提示权限不足",
     "[## 314207 ##] 客户要求导出全部终端清单",
+    "日志上传失败，提示权限不足",
+    "File upload failed with 500 error",
 };
 foreach (var s in notices) sb.AppendLine($"  {SubjectParser.IsAutoNotice(s),-5} 通知  {s}");
 foreach (var s in realTitles) sb.AppendLine($"  {SubjectParser.IsAutoNotice(s),-5} 真标题 {s}");

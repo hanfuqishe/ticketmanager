@@ -361,6 +361,10 @@ public class WorkflowService
             ApplyDomainMappings();
         }
 
+        // 3-6. 英文真实标题翻中文：只对“首封是回执、真实标题在后续回复”的线索生效，
+        // 有缓存时不调 AI；放在无新邮件分支之后，保证旧库里的英文标题也能被补翻
+        await TranslateNoticeTitlesAsync(progress, ct);
+
         // 打开态但 1 个月没有往来的线索 → 已搁置（搁置态）。确定性规则、不调 AI；
         // 放在 AI 阶段之后、且无新邮件时也要跑：时间在走，不同步也会变旧。
         var shelved = ShelveStaleThreadsInDb();
@@ -474,6 +478,9 @@ public class WorkflowService
         bool stop = false;
         var label = FolderLabel(folder.Name);
         var toDownload = new List<ZohoMessageSummary>();
+        // 一次性载入本地已知的 Zoho 线程/消息键，扫描时在内存里判重（原先每条列表摘要各查一次 SQLite）
+        var (knownThreadIds, knownMsgKeys) = _db.LoadZohoKeys(folder.Name);
+        var windowCutoffMs = DateTimeOffset.UtcNow.AddDays(-_config.FirstSyncDays).ToUnixTimeMilliseconds();
 
         // ---- 阶段 1：扫描列表，收集窗口内/游标后 且 未下载 的邮件 ----
         int scanned = 0;
@@ -488,11 +495,11 @@ public class WorkflowService
                 var recv = long.TryParse(m.ReceivedTime, out var r) ? r : 0;
                 if (recv > newestRecv) newestRecv = recv;
                 if (!fullScan && recv <= cursor) { stop = true; break; }   // 增量：到达上次同步点
-                if (fullScan && !WithinWindow(recv))
+                if (fullScan && !WithinWindow(recv, windowCutoffMs))
                 {
                     // 全量：超出时间窗口。已关注线索的延续（本地已有同 Zoho 线程）仍纳入，补拉其历史邮件；
                     // 无关旧邮件则跳过继续翻页（可能还有其他已关注线程的旧邮件），避免漏掉。
-                    if (m.ThreadId > 0 && _db.EmailExistsByZohoThreadId(m.ThreadId))
+                    if (m.ThreadId > 0 && knownThreadIds.Contains(m.ThreadId))
                     {
                         // 命中已关注线索 → 落入下面正常纳入
                     }
@@ -508,14 +515,14 @@ public class WorkflowService
                 AccumulateContactNames(m.ToAddress, m.CcAddress);
                 // 先判断是否属于关注的邮箱，再看本地是否已下载：
                 // 新增关注邮箱后全量重扫时，能重新拉取其相关且未下载的邮件
-                if (!IsMonitoredSummary(m)) continue;
+                if (!IsMonitoredSummary(m, knownThreadIds)) continue;
                 // 额外归档夹：只收与工单体系相关的（主题带工单号，或属于本地已存在的同一 Zoho 对话），
                 // 邮件列表/订阅/通知夹里的无关邮件不进库。
                 if (extraFolder &&
                     string.IsNullOrEmpty(SubjectParser.Parse(m.Subject ?? "")?.TicketNumber) &&
-                    !(m.ThreadId > 0 && _db.EmailExistsByZohoThreadId(m.ThreadId)))
+                    !(m.ThreadId > 0 && knownThreadIds.Contains(m.ThreadId)))
                     continue;
-                if (_db.EmailExistsByZohoId(folder.Name, m.MessageId.ToString()))
+                if (knownMsgKeys.Contains(DatabaseService.ZohoKey(folder.Name, m.MessageId.ToString())))
                     continue;                                                // 已下载，跳过
                 toDownload.Add(m);
             }
@@ -525,6 +532,7 @@ public class WorkflowService
         // ---- 阶段 2：并发下载内容（N 路，N=并发设置），写库串行化，报告准确进度 ----
         int downloaded = 0;
         using var writeLock = new SemaphoreSlim(1, 1); // SQLite 写锁：下载可并行，入库排队
+        var knownLock = new object();                  // knownThreadIds/knownMsgKeys 会在 N 路下载里增删，读写都要加锁
         try
         {
             await Parallel.ForEachAsync(toDownload, new ParallelOptions
@@ -534,13 +542,21 @@ public class WorkflowService
             }, async (m, ct2) =>
             {
                 var email = await api.ToEmailMessageAsync(accountId, folder.Id, m, folder.Name, ct2);
-                if (email != null && IsMonitoredZoho(email))
+                if (email == null)
+                {
+                    var d0 = Interlocked.Increment(ref downloaded);
+                    progress?.Report($"正在下载{label}… {d0}/{toDownload.Count}");
+                    return;
+                }
+                bool monitored;
+                lock (knownLock) monitored = IsMonitoredZoho(email, knownThreadIds);
+                if (monitored)
                 {
                     // 归档夹里的副本可能换了 MessageId（正文/主题没变）：按“同主题+同正文”认作已入库，避免重复
                     if (extraFolder && _db.EmailExistsByContent(email.ContentHash, email.Subject))
                     {
-                        var d0 = Interlocked.Increment(ref downloaded);
-                        progress?.Report($"正在下载{label}… {d0}/{toDownload.Count}");
+                        var d1 = Interlocked.Increment(ref downloaded);
+                        progress?.Report($"正在下载{label}… {d1}/{toDownload.Count}");
                         return;
                     }
                     var parsed = SubjectParser.Parse(email.Subject);
@@ -555,7 +571,17 @@ public class WorkflowService
                     if (string.IsNullOrEmpty(email.TicketNumber))
                         email.TicketNumber = ExtractTicketFromBody(email.BodyText);
                     await writeLock.WaitAsync(ct2);
-                    try { _db.UpsertEmail(email); InlineImageStorage.Save(email); newCount++; }
+                    try
+                    {
+                        _db.UpsertEmail(email);
+                        InlineImageStorage.Save(email);
+                        lock (knownLock)
+                        {
+                            if (email.ZohoThreadId is > 0) knownThreadIds.Add(email.ZohoThreadId.Value);
+                            knownMsgKeys.Add(DatabaseService.ZohoKey(email.Folder, email.ZohoMessageId));
+                        }
+                        newCount++;
+                    }
                     finally { writeLock.Release(); }
                 }
                 var d = Interlocked.Increment(ref downloaded);
@@ -581,24 +607,22 @@ public class WorkflowService
         _ => name
     };
 
-    /// <summary>全量扫描时判断 receivedTime(ms) 是否在 首次同步时间窗口 内。</summary>
-    private bool WithinWindow(long receivedMs)
-    {
-        var cutoff = DateTimeOffset.UtcNow.AddDays(-_config.FirstSyncDays).ToUnixTimeMilliseconds();
-        return receivedMs >= cutoff;
-    }
+    /// <summary>全量扫描时判断 receivedTime(ms) 是否在 首次同步时间窗口 内（cutoff 由调用方一次算好，避免逐条重算）。</summary>
+    private static bool WithinWindow(long receivedMs, long cutoffMs) => receivedMs >= cutoffMs;
 
     /// <summary>任一关注客服邮箱出现在 收件人/抄送/发件人 中即纳入；已关注线索（同 Zoho 线程）的邮件也纳入。</summary>
-    private bool IsMonitoredZoho(EmailMessage e)
+    private bool IsMonitoredZoho(EmailMessage e, HashSet<long> knownThreadIds)
     {
         if (IsNotificationSender(e.FromAddress)) return true; // 厂商通知（如日志上传）直接采集
         if (_monitored.Count == 0) return true;
         // 已关注线索的延续/回复：本地已有同 Zoho 线程的邮件即纳入
-        if (e.ZohoThreadId is > 0 && _db.EmailExistsByZohoThreadId(e.ZohoThreadId.Value)) return true;
-        var participants = new List<string> { e.FromAddress };
-        participants.AddRange(SplitList(e.ToAddresses));
-        participants.AddRange(SplitList(e.CcAddresses));
-        return participants.Any(p => _monitored.Contains(p));
+        if (e.ZohoThreadId is > 0 && knownThreadIds.Contains(e.ZohoThreadId.Value)) return true;
+        if (_monitored.Contains(e.FromAddress)) return true;
+        foreach (var a in SplitList(e.ToAddresses))
+            if (_monitored.Contains(a)) return true;
+        foreach (var a in SplitList(e.CcAddresses))
+            if (_monitored.Contains(a)) return true;
+        return false;
     }
 
     /// <summary>厂商工单通知发件人（如日志上传通知），即使不在关注列表也应采集，用于更新线索状态。</summary>
@@ -622,16 +646,18 @@ public class WorkflowService
     }
 
     /// <summary>列表摘要中 发件人/收件人/抄送 任一命中关注客服邮箱即纳入（下载前用邮件头预判）。</summary>
-    private bool IsMonitoredSummary(ZohoMessageSummary m)
+    private bool IsMonitoredSummary(ZohoMessageSummary m, HashSet<long> knownThreadIds)
     {
         if (IsNotificationSender(m.FromAddress)) return true; // 厂商通知（如日志上传）直接采集
         if (_monitored.Count == 0) return true;
         // 已关注线索的延续/回复：本地已有同 Zoho 线程的邮件，即使参与人不在关注列表也纳入
-        if (m.ThreadId > 0 && _db.EmailExistsByZohoThreadId(m.ThreadId)) return true;
-        var participants = new List<string> { m.FromAddress };
-        foreach (var a in ExtractAddressesFromString(m.ToAddress)) participants.Add(a);
-        foreach (var a in ExtractAddressesFromString(m.CcAddress)) participants.Add(a);
-        return participants.Any(p => _monitored.Contains(p));
+        if (m.ThreadId > 0 && knownThreadIds.Contains(m.ThreadId)) return true;
+        if (_monitored.Contains(m.FromAddress)) return true;
+        foreach (var a in ExtractAddressesFromString(m.ToAddress))
+            if (_monitored.Contains(a)) return true;
+        foreach (var a in ExtractAddressesFromString(m.CcAddress))
+            if (_monitored.Contains(a)) return true;
+        return false;
     }
 
     /// <summary>从地址串中提取所有邮箱地址（Zoho 的 to/cc 常带姓名与 HTML 编码）。</summary>
@@ -947,7 +973,7 @@ public class WorkflowService
             var tasks = pending.Select(async e =>
             {
                 ct.ThrowIfCancellationRequested();
-                var r = await ai.ExtractMetaAsync(e);
+                var r = await ai.ExtractMetaAsync(e, ct);
                 if (r != null)
                 {
                     var product = string.IsNullOrEmpty(e.Product) ? r.Value.Product : e.Product;
@@ -987,9 +1013,9 @@ public class WorkflowService
 
     // ================= 提新工单（发信） =================
 
-    /// <summary>可用的客服收件邮箱（关注的客服邮箱，去重；含自动发现的 support 邮箱）。</summary>
+    /// <summary>可用的客服收件邮箱（关注的客服邮箱，去重并按字母序稳定排序，避免每次打开下拉顺序变化）。</summary>
     public List<string> GetSupportRecipients()
-        => _monitored.ToList();
+        => _monitored.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
 
     // ================= 联系人姓名映射（从收件/抄送的 “姓名<邮箱>” 提取） =================
     private readonly Dictionary<string, Dictionary<string, int>> _contactNames = new(StringComparer.OrdinalIgnoreCase);
@@ -1063,12 +1089,12 @@ public class WorkflowService
     {
         var set = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
         if (string.IsNullOrEmpty(enterprise)) return set.ToList();
-        foreach (var e in _db.LoadEmailsMeta())
+        // 只取该企业相关邮件的三列地址（不再是全库元数据里内存筛）
+        foreach (var row in _db.GetEnterpriseAddresses(enterprise))
         {
-            if (!string.Equals(e.Enterprise, enterprise, StringComparison.OrdinalIgnoreCase)) continue;
-            AddCustomerContact(e.FromAddress, set);
-            foreach (var a in SplitList(e.ToAddresses)) AddCustomerContact(a, set);
-            foreach (var a in SplitList(e.CcAddresses)) AddCustomerContact(a, set);
+            AddCustomerContact(row.FromAddress, set);
+            foreach (var a in SplitList(row.ToAddresses)) AddCustomerContact(a, set);
+            foreach (var a in SplitList(row.CcAddresses)) AddCustomerContact(a, set);
         }
         return set.ToList();
     }
@@ -1104,11 +1130,11 @@ public class WorkflowService
     public List<string> GetColleagueContacts()
     {
         var set = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var e in _db.LoadEmailsMeta())
+        foreach (var row in _db.GetAllAddressColumns())
         {
-            AddColleague(e.FromAddress, set);
-            foreach (var a in SplitList(e.ToAddresses)) AddColleague(a, set);
-            foreach (var a in SplitList(e.CcAddresses)) AddColleague(a, set);
+            AddColleague(row.FromAddress, set);
+            foreach (var a in SplitList(row.ToAddresses)) AddColleague(a, set);
+            foreach (var a in SplitList(row.CcAddresses)) AddColleague(a, set);
         }
         return set.ToList();
     }
@@ -1159,7 +1185,7 @@ public class WorkflowService
                 var from = _config.ImapUsername;
                 if (string.IsNullOrEmpty(from))
                     return (false, "未配置发件邮箱（同步设置中的 IMAP 账号）。");
-                var api = new ZohoMailApiService(_config);
+                var api = ZohoApi();
                 var accountId = await api.GetAccountIdAsync(ct);
                 if (accountId == null) return (false, "无法获取 Zoho 账号，请检查 Zoho REST API 配置。");
                 return await api.SendEmailAsync(accountId.Value, from, to, cc, subject, content, "html", ct, attachments);
@@ -1451,10 +1477,11 @@ public class WorkflowService
         if (string.IsNullOrEmpty(_config.DeepSeekApiKey)) return null;
         var tid = _db.ResolveThreadId(rootEmailId);
         if (tid <= 0) return null;
-        var thread = _db.LoadThreads().FirstOrDefault(t => t.Id == tid);
+        var thread = _db.LoadThreadHeaders().FirstOrDefault(t => t.Id == tid);
         if (thread == null) return null;
+        thread.Emails = _db.LoadEmailsByThreadId(tid);
         using var ai = new DeepSeekService(_config);
-        var r = await ai.SummarizeThreadAsync(thread);
+        var r = await ai.SummarizeThreadAsync(thread, ct: ct);
         if (r == null) return null;
         _db.UpdateThreadStatus(tid, r.Value.Status, r.Value.Summary, ""); // AI 采纳，清空手工理由
         progress?.Report("正在总结工单状态…");
@@ -1472,7 +1499,8 @@ public class WorkflowService
     {
         // 每个线程的首封邮件始终保留原主题（对已保存的旧数据也立即生效）
         _db.ClearFirstEmailTitles();
-        var threads = _db.LoadThreads();
+        // 只取线索表头，邮件只读一次（原先 LoadThreads 内部与这里各读一遍全量正文）
+        var threads = _db.LoadThreadHeaders();
         var emails = _db.LoadAllEmails();
         var displayByThread = new ThreadBuilder().BuildDisplayByThread(emails);
         // 按 ThreadId 一次性分组，避免每个线程都对全量邮件线性过滤（O(T×E) → O(E)）
@@ -1520,15 +1548,23 @@ public class WorkflowService
     }
 
     /// <summary>把“首封只是自动通知”的线索标题改成真实标题。只改内存（不写库、不调 AI）：
-    /// 加载是同步路径，写库反而造成“每次加载都写一遍”；需要落库/需要 AI 兑底的在同步的标题生成阶段做。</summary>
-    private static void ApplyNoticeTitles(List<TicketThread> threads)
+    /// 加载是同步路径，写库反而造成“每次加载都写一遍”；需要落库/需要 AI 兜底的在同步的标题生成阶段做。
+    /// 真实标题如果是英文，优先用已缓存的 AI 中文译名（见 <see cref="TranslateNoticeTitlesAsync"/>）。</summary>
+    private void ApplyNoticeTitles(List<TicketThread> threads)
     {
+        Dictionary<string, string>? translations = null;
         foreach (var t in threads)
         {
             var first = t.Emails.Count > 0 ? t.Emails[0] : null;
             if (first == null || !SubjectParser.IsAutoNotice(first.Subject)) continue;
             var title = ResolveNoticeTitle(t.Emails, first);
-            if (title.Length > 0) first.AiTitle = title;
+            if (title.Length == 0) continue;
+            if (!SubjectParser.ContainsCjk(title))
+            {
+                translations ??= _db.LoadTitleTranslations();
+                if (translations.TryGetValue(title, out var zh)) title = zh;
+            }
+            first.AiTitle = title;
         }
     }
 
@@ -1584,11 +1620,80 @@ public class WorkflowService
             ct.ThrowIfCancellationRequested();
             string? title = noticeTitles.TryGetValue(e.Id, out var nt)
                 ? nt                                   // 通知类首封：规则定出来的真实标题
-                : await ai.SummarizeTitleAsync(e);     // 其余（含认不出的通知）：AI 读这封邮件提炼
+                : await ai.SummarizeTitleAsync(e, ct); // 其余（含认不出的通知）：AI 读这封邮件提炼
             if (!string.IsNullOrWhiteSpace(title))
                 _db.UpdateAiTitle(e.Id, title.Trim().Trim('"', '「', '」'));
             var d = Interlocked.Increment(ref done);
             progress?.Report($"正在生成标题… {d}/{toTitle.Count}");
+        });
+        await Task.WhenAll(tasks);
+    }
+
+    /// <summary>把“首封只是自动通知、真实标题来自后续回复且是英文”的线索标题翻成中文：
+    /// 只处理首封是回执的线程，按主题规则取真实标题；缓存（TitleTranslations）命中时零 AI 调用，
+    /// 未命中才调 AI 并写缓存 + 回写首封 AiTitle。无新邮件时也跑一次，保证旧数据里的英文标题被补翻。</summary>
+    private async Task TranslateNoticeTitlesAsync(IProgress<string>? progress, CancellationToken ct)
+    {
+        if (!_config.EnableAiTitle || string.IsNullOrEmpty(_config.DeepSeekApiKey)) return;
+
+        var byThread = _db.LoadEmailsMeta()
+            .Where(e => e.ThreadId > 0)
+            .GroupBy(e => e.ThreadId)
+            .ToDictionary(g => g.Key, g => g.OrderBy(e => e.DateSent).ThenBy(e => e.Id).ToList());
+        if (byThread.Count == 0) return;
+
+        var translations = _db.LoadTitleTranslations();
+        var todo = new List<(long FirstId, string Title)>();
+        foreach (var (_, list) in byThread)
+        {
+            var first = list[0];
+            if (!SubjectParser.IsAutoNotice(first.Subject)) continue;
+            // 与 ResolveNoticeTitle 的主题规则一致：线程里第一封非通知邮件的 Fault 就是真实标题
+            string title = "";
+            foreach (var e in list)
+            {
+                if (ReferenceEquals(e, first) || SubjectParser.IsAutoNotice(e.Subject)) continue;
+                var fault = SubjectParser.Parse(e.Subject)?.Fault;
+                if (!string.IsNullOrWhiteSpace(fault)) { title = fault.Trim(); break; }
+            }
+            if (title.Length == 0)
+            {
+                // 线程里只有回执：退回 ResolveNoticeTitle 的正文引用规则（加载路径用的是同一算法，
+                // 这样缓存键与界面显示用的标题一致，加载时才能命中）
+                var full = _db.LoadEmailsByThread(first.ThreadId);
+                var notice = full.FirstOrDefault(x => x.Id == first.Id);
+                if (notice != null) title = ResolveNoticeTitle(full, notice);
+            }
+            if (title.Length == 0) continue;
+            if (SubjectParser.ContainsCjk(title))
+            {
+                // 规则定出来的标题是中文（如回执正文引用了中文标题）→ 替换掉英文 AI 摘要
+                if (first.AiTitle != title) _db.UpdateAiTitle(first.Id, title);
+                continue;
+            }
+            if (translations.TryGetValue(title, out var zh))
+            {
+                if (first.AiTitle != zh) _db.UpdateAiTitle(first.Id, zh);
+                continue;
+            }
+            todo.Add((first.Id, title));
+        }
+        if (todo.Count == 0) return;
+
+        using var ai = new DeepSeekService(_config);
+        int done = 0;
+        var tasks = todo.Select(async item =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var zh = await ai.TranslateSubjectAsync(item.Title, ct);
+            if (!string.IsNullOrWhiteSpace(zh))
+            {
+                zh = zh.Trim().Trim('"', '「', '」', '“', '”', '。');
+                _db.SaveTitleTranslation(item.Title, zh);
+                _db.UpdateAiTitle(item.FirstId, zh);
+            }
+            var d = Interlocked.Increment(ref done);
+            progress?.Report($"正在翻译英文标题… {d}/{todo.Count}");
         });
         await Task.WhenAll(tasks);
     }
@@ -1626,7 +1731,7 @@ public class WorkflowService
                 prevSummary = t.StatusSummary;
                 if (focus.Count == 0) focus = null;
             }
-            var r = await ai.SummarizeThreadAsync(t, focus, prevSummary);
+            var r = await ai.SummarizeThreadAsync(t, focus, prevSummary, ct);
             if (r != null)
                 _db.UpdateThreadStatus(t.Id, r.Value.Status, r.Value.Summary, "");
             var d = Interlocked.Increment(ref done);

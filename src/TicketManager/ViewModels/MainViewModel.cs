@@ -25,6 +25,21 @@ public class MainViewModel : ViewModelBase
     private TreeSortMode _sortMode = TreeSortMode.Time;
     private SortOption _selectedSort = null!;
 
+    /// <summary>根邮件 Id → 所在客户/产品分组与根节点：合并新线索时用 O(1) 查找，
+    /// 避免每个新线程都对整棵树扫一遍（原先首轮 1500 条线索 ≈ O(N²)）。</summary>
+    private readonly Dictionary<long, RootLocation> _rootIndex = new();
+    private sealed record RootLocation(CustomerGroupViewModel Customer, ProductGroupViewModel Product, EmailNodeViewModel Root);
+
+    /// <summary>本次合并中被改过的分组：合并结束后统一重排，避免每插入一条线索就 Remove/Insert 三层集合。</summary>
+    private readonly HashSet<ProductGroupViewModel> _dirtyProducts = new();
+    private readonly HashSet<CustomerGroupViewModel> _dirtyCustomers = new();
+
+    /// <summary>客户 Logo：AI 推断官网域名 + 官网/favicon 下载 + 本地缩放缓存（AI 不直接生成图片）。</summary>
+    private CompanyLogoService? _logoService;
+    private DeepSeekService? _logoAi;
+    private int _logoRefreshRunning;
+    private int _logoRefreshPending;
+
     /// <summary>当前新邮件（未读）数量，托盘角标显示用。</summary>
     public int NewEmailCount => _threads.Sum(t => t.Emails.Count(e => e.IsNew));
 
@@ -43,6 +58,10 @@ public class MainViewModel : ViewModelBase
     {
         _customers.Clear();
         foreach (var i in items) _customers.Add(i);
+        // 整棵树换了对象：清空脏分组并重建根索引，否则旧索引会指向已被丢弃的节点
+        _dirtyCustomers.Clear();
+        _dirtyProducts.Clear();
+        RebuildRootIndex();
     }
 
     public ObservableCollection<SortOption> SortOptions { get; } = new()
@@ -128,6 +147,10 @@ public class MainViewModel : ViewModelBase
         get => _statusText;
         set { if (Set(ref _statusText, value)) AppendLog(value); }
     }
+
+    /// <summary>进度日志节流用：上次把进度消息写入运行日志的时间。下载阶段每封邮件都会上报一次进度，
+    /// 若每次都追加日志，一次同步会往 Logs 里塞上千条无意义记录并持续刷新 UI。</summary>
+    private DateTime _lastProgressLogAt = DateTime.MinValue;
 
     /// <summary>运行日志上限：长期运行时丢弃最旧条目，避免内存无限增长。</summary>
     private const int MaxLogEntries = 20000;
@@ -543,18 +566,18 @@ public class MainViewModel : ViewModelBase
     {
         _workflow = workflow;
         _selectedSort = SortOptions[0];
-        SyncCommand = new RelayCommand(async _ => await SyncAsync());
+        SyncCommand = new AsyncRelayCommand(async _ => await SyncAsync());
         StopSyncCommand = new RelayCommand(_ => StopSync());
-        TranslateEmailCommand = new RelayCommand(async _ => await TranslateEmailAsync());
+        TranslateEmailCommand = new AsyncRelayCommand(async _ => await TranslateEmailAsync());
         OpenSettingsCommand = new RelayCommand(_ => OpenSettings());
         SignaturesCommand = new RelayCommand(_ => OpenSignatures());
-        ClearDataCommand = new RelayCommand(async _ => await ClearAllDataAsync());
+        ClearDataCommand = new AsyncRelayCommand(async _ => await ClearAllDataAsync());
         JumpToNewMailCommand = new RelayCommand(_ => JumpToNewMailRequested?.Invoke());
         SubmitTicketCommand = new RelayCommand(_ => OpenSubmitTicket());
-        RegenerateAiSummaryCommand = new RelayCommand(async _ => await RegenerateSelectedThreadStatusAsync());
+        RegenerateAiSummaryCommand = new AsyncRelayCommand(async _ => await RegenerateSelectedThreadStatusAsync());
         FontSettingsCommand = new RelayCommand(_ => OpenFontSettings());
-        OpenAttachmentCommand = new RelayCommand(async p => await OpenAttachmentAsync(p as string));
-        SaveAttachmentCommand = new RelayCommand(async p => await SaveAttachmentAsync(p as string));
+        OpenAttachmentCommand = new AsyncRelayCommand(async p => await OpenAttachmentAsync(p as string));
+        SaveAttachmentCommand = new AsyncRelayCommand(async p => await SaveAttachmentAsync(p as string));
     }
 
     /// <summary>点击附件：下载到缓存目录并用系统默认应用打开（未下载前仅存文件名，不占用存储）。</summary>
@@ -782,10 +805,15 @@ public class MainViewModel : ViewModelBase
         App.Log("StopSync", new Exception($"已请求停止同步（manual={(manual != null)}, auto={(auto != null)}）"));
     }
 
-    /// <summary>创建进度报告器：更新状态栏文字，并从 “x/y” 消息解析百分比驱动进度条。</summary>
+    /// <summary>创建进度报告器：更新状态栏文字，并从 “x/y” 消息解析百分比驱动进度条。
+    /// 进度消息高频（每封邮件一条）：状态栏/进度条实时更新，运行日志按 2 秒节流，避免刷屏与 UI 抖动。</summary>
     private IProgress<string> CreateProgress() => new Progress<string>(s =>
     {
-        StatusText = s;
+        if (Set(ref _statusText, s) && DateTime.UtcNow - _lastProgressLogAt >= TimeSpan.FromSeconds(2))
+        {
+            _lastProgressLogAt = DateTime.UtcNow;
+            AppendLog(s);
+        }
         UpdateProgress(s);
     });
 
@@ -840,15 +868,32 @@ public class MainViewModel : ViewModelBase
             try
             {
                 await _workflow.RunAutoSyncLoopAsync(
-                    onSynced: _ => Application.Current.Dispatcher.Invoke(() =>
-                    {
-                        _threads = _workflow.LoadThreads();
-                        MergeThreads(_threads); // 增量合并新邮件到现有树，保留折叠层次
-                    }),
+                    onSynced: count => { _ = ReloadAfterSyncAsync(); },
                     progress, ct);
             }
-            catch (OperationCanceledException) { }
+            catch (OperationCanceledException) { /* 停止自动收取时的正常取消，不是错误，无需留痕 */ }
         }, ct);
+    }
+
+    /// <summary>同步结束后的刷新：把“整库加载 + 线程重建扫描”放到后台线程，只有合并树（写 ObservableCollection）回到 UI 线程，
+    /// 避免自动收取每次轮询都把 UI 卡住（LoadThreads 会全表读取所有邮件正文）。</summary>
+    private async Task ReloadAfterSyncAsync()
+    {
+        try
+        {
+            var loaded = await Task.Run(() => _workflow.LoadThreads());
+            _threads = loaded;
+            // 自动同步的 onSynced 从后台线程回调：加载可以后台跑，但合并会改 ObservableCollection，必须回 UI 线程
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher != null && !dispatcher.CheckAccess())
+                await dispatcher.InvokeAsync(() => MergeThreads(_threads));
+            else
+                MergeThreads(_threads); // 增量合并新邮件到现有树，保留折叠层次
+        }
+        catch (Exception ex)
+        {
+            App.Log("AutoSync.Reload", ex);
+        }
     }
 
     /// <summary>停止自动收取。</summary>
@@ -865,7 +910,153 @@ public class MainViewModel : ViewModelBase
         _expandDepth = _workflow.GetExpandDepth(); // 恢复上次的“展开层次”设置
         _threads = _workflow.LoadThreads();
         RebuildTree();
+        ApplyKnownCompanyLogos();
+        QueueCompanyLogoRefresh();
         StatusText = $"已加载 {_threads.Count} 条工单线索";
+    }
+
+    /// <summary>用已缓存的文件恢复客户 Logo（不联网），避免每次重建树都空一段时间。</summary>
+    private void ApplyKnownCompanyLogos()
+    {
+        try
+        {
+            _logoService ??= new CompanyLogoService(_workflow.Config);
+            foreach (var cust in Customers)
+            {
+                if (cust.HasLogo) continue;
+                if (_logoService.TryGetCached(cust.Name) is { } path) cust.SetLogo(path);
+            }
+        }
+        catch (Exception ex)
+        {
+            App.Log("CompanyLogo.Apply", ex);
+        }
+    }
+
+    /// <summary>手动“重新获取 Logo”入口：force=true 时重试此前失败（7 天内不再重试）的客户；onlyCompany 指定单个客户。</summary>
+    public void RefreshCompanyLogos(bool force = false, string? onlyCompany = null) => QueueCompanyLogoRefresh(force, onlyCompany);
+
+    /// <summary>把联网获取 Logo 的请求排入后台（合并短时间内的多次触发，避免重建树时反复排队）。</summary>
+    private void QueueCompanyLogoRefresh(bool force = false, string? onlyCompany = null)
+    {
+        if (!force && !_workflow.Config.AutoCompanyLogo) return;
+        if (Interlocked.Exchange(ref _logoRefreshPending, 1) == 1 && !force) return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (!force) await Task.Delay(1500); // 等树先渲染出来，避免启动时抢带宽/抢 UI
+                await RefreshCompanyLogosAsync(force, onlyCompany);
+            }
+            catch (Exception ex)
+            {
+                App.Log("CompanyLogo.Refresh", ex);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _logoRefreshPending, 0);
+            }
+        });
+    }
+
+    private async Task RefreshCompanyLogosAsync(bool force, string? onlyCompany)
+    {
+        if (Interlocked.Exchange(ref _logoRefreshRunning, 1) == 1) return;
+        try
+        {
+            if (!force && !_workflow.Config.AutoCompanyLogo) return;
+            _logoService ??= new CompanyLogoService(_workflow.Config);
+            _logoAi ??= new DeepSeekService(_workflow.Config);
+            var dispatcher = Application.Current?.Dispatcher;
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+            foreach (var cust in Customers.ToList())
+            {
+                if (cts.IsCancellationRequested) break;
+                if (onlyCompany != null && !string.Equals(cust.Name, onlyCompany, StringComparison.Ordinal)) continue;
+                if (!force && cust.HasLogo) continue;
+
+                var domains = CollectCustomerDomains(cust);
+                var path = await _logoService.EnsureLogoAsync(cust.Name, domains, _logoAi, force, cts.Token)
+                    .ConfigureAwait(false);
+                if (path == null) continue;
+
+                var target = cust;
+                if (dispatcher != null)
+                    await dispatcher.InvokeAsync(() => target.SetLogo(path));
+                else
+                    target.SetLogo(path);
+            }
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _logoRefreshRunning, 0);
+        }
+    }
+
+    /// <summary>
+    /// 收集客户邮件里出现最多的邮箱域名，作为官网域名推断的辅助证据。
+    /// 会排除本司客服域名与监控邮箱域名——客户线索里往往是我们自己的 support 邮箱在回复。
+    /// </summary>
+    private List<string> CollectCustomerDomains(CustomerGroupViewModel cust)
+    {
+        var excluded = BuildExcludedDomains();
+        var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var prod in cust.Products)
+            foreach (var root in prod.Threads)
+                foreach (var node in FlattenEmailNodes(root))
+                {
+                    var addr = node.Email.FromAddress;
+                    var at = addr.LastIndexOf('@');
+                    if (at <= 0 || at >= addr.Length - 1) continue;
+                    var domain = addr[(at + 1)..].Trim().ToLowerInvariant();
+                    if (domain.Length == 0 || domain.Contains(' ') || domain.Contains('>')) continue;
+                    if (IsExcludedDomain(domain, excluded)) continue;
+                    counts[domain] = counts.GetValueOrDefault(domain) + 1;
+                }
+
+        return counts.OrderByDescending(kv => kv.Value)
+            .Select(kv => kv.Key)
+            .Take(3)
+            .ToList();
+    }
+
+    /// <summary>本司客服域名 + 受监控邮箱的域名：这些域名不代表客户自己的官网。</summary>
+    private HashSet<string> BuildExcludedDomains()
+    {
+        var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in _workflow.Config.MySupportDomains)
+            AddDomainOrAddress(excluded, raw);
+        foreach (var address in _workflow.MonitoredAddresses)
+            AddDomainOrAddress(excluded, address);
+        return excluded;
+    }
+
+    private static void AddDomainOrAddress(HashSet<string> set, string? raw)
+    {
+        var value = raw?.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(value)) return;
+        var at = value.LastIndexOf('@');
+        if (at >= 0) value = value[(at + 1)..].Trim();
+        if (value.Length > 0) set.Add(value);
+    }
+
+    private static bool IsExcludedDomain(string domain, HashSet<string> excluded)
+    {
+        if (excluded.Count == 0) return false;
+        if (excluded.Contains(domain)) return true;
+        foreach (var e in excluded)
+            if (domain.EndsWith("." + e, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    private static IEnumerable<EmailNodeViewModel> FlattenEmailNodes(EmailNodeViewModel root)
+    {
+        yield return root;
+        foreach (var child in root.Children)
+            foreach (var node in FlattenEmailNodes(child))
+                yield return node;
     }
 
     /// <summary>
@@ -960,20 +1151,15 @@ public class MainViewModel : ViewModelBase
     {
         _workflow.SetThreadStatusByRootEmail(rootEmailId, status, reason);
         long updatedThreadId = 0;
-        EmailNodeViewModel? targetRoot = null; // 被改状态的线索根节点（若命中）
-        foreach (var cust in Customers)
-            foreach (var prod in cust.Products)
-                foreach (var root in prod.Threads)
-                {
-                    if (root.Email.Id != rootEmailId) continue;
-                    updatedThreadId = root.Email.ThreadId;
-                    targetRoot = root;
-                    root.ThreadOwner.Thread.Status = status;
-                    root.ThreadOwner.Thread.StatusSummary = "";
-                    root.ThreadOwner.Thread.StatusReason = reason;
-                    root.RefreshThreadInfo();
-                    break;
-                }
+        var targetRoot = FindRootNode(rootEmailId); // 被改状态的线索根节点（若命中）
+        if (targetRoot != null)
+        {
+            updatedThreadId = targetRoot.Email.ThreadId;
+            targetRoot.ThreadOwner.Thread.Status = status;
+            targetRoot.ThreadOwner.Thread.StatusSummary = "";
+            targetRoot.ThreadOwner.Thread.StatusReason = reason;
+            targetRoot.RefreshThreadInfo();
+        }
         // 同步写回 _threads：否则下面的 ApplyFilterInPlace/MergeThreads 会拿旧状态把这条线索又插回树里
         SyncMemoryThread(rootEmailId, t =>
         {
@@ -1022,18 +1208,15 @@ public class MainViewModel : ViewModelBase
             return;
         }
         long updatedThreadId = 0;
-        foreach (var cust in Customers)
-            foreach (var prod in cust.Products)
-                foreach (var root in prod.Threads)
-                {
-                    if (root.Email.Id != rootEmailId) continue;
-                    updatedThreadId = root.Email.ThreadId;
-                    root.ThreadOwner.Thread.Status = r.Value.Status;
-                    root.ThreadOwner.Thread.StatusSummary = r.Value.Summary;
-                    root.ThreadOwner.Thread.StatusReason = ""; // AI 采纳，清空手工理由
-                    root.RefreshThreadInfo();
-                    break;
-                }
+        var root = FindRootNode(rootEmailId);
+        if (root != null)
+        {
+            updatedThreadId = root.Email.ThreadId;
+            root.ThreadOwner.Thread.Status = r.Value.Status;
+            root.ThreadOwner.Thread.StatusSummary = r.Value.Summary;
+            root.ThreadOwner.Thread.StatusReason = ""; // AI 采纳，清空手工理由
+            root.RefreshThreadInfo();
+        }
         SyncMemoryThread(rootEmailId, t =>
         {
             t.Status = r.Value.Status;
@@ -1068,7 +1251,8 @@ public class MainViewModel : ViewModelBase
         {
             var progress = CreateProgress();
             var n = await _workflow.SyncAndProcessAsync(progress, ct);
-            _threads = _workflow.LoadThreads();
+            // 整库加载放后台：LoadThreads 会全表读取所有邮件正文，放在 UI 线程会让窗口在同步结束时冻结
+            _threads = await Task.Run(() => _workflow.LoadThreads());
             MergeThreads(_threads); // 增量合并新邮件到现有树，保留折叠层次
             StatusText = $"同步完成：新增 {n} 封邮件，共 {_threads.Count} 条线索";
             App.Log("SyncAsync", new Exception($"同步完成 新增 {n}"));
@@ -1087,7 +1271,7 @@ public class MainViewModel : ViewModelBase
             App.Log("SyncAsync", ex);
             try
             {
-                _threads = _workflow.LoadThreads();
+                _threads = await Task.Run(() => _workflow.LoadThreads());
                 MergeThreads(_threads);
             }
             catch (Exception mergeEx) { App.Log("SyncAsync.MergeAfterFail", mergeEx); }
@@ -1264,13 +1448,19 @@ public class MainViewModel : ViewModelBase
         // 界面里的 ThreadId 可能与数据库不一致，按 ThreadId 更新会清 0 行 → 重启后仍显示未读
         EmailNodeViewModel? target = null;
         foreach (var cust in Customers)
+        {
             foreach (var prod in cust.Products)
+            {
                 foreach (var root in prod.Threads)
-                    if (root.Email.ThreadId == threadId)
-                    {
-                        target = root;
-                        break;
-                    }
+                {
+                    if (root.Email.ThreadId != threadId) continue;
+                    target = root;
+                    break;
+                }
+                if (target != null) break;
+            }
+            if (target != null) break;
+        }
         if (target == null) return;
         var ids = new List<long>();
         CollectEmailIds(target, ids);
@@ -1403,15 +1593,21 @@ public class MainViewModel : ViewModelBase
     // 重建树前捕获的展开状态（key：客户/产品名称、邮件 Id），用于自动同步等重建后保留用户的折叠层次
     private Dictionary<string, bool> _vmExpansion = new();
 
+    /// <summary>客户分组的展开状态键。</summary>
+    private static string CustomerExpansionKey(string customer) => "c:" + customer;
+
+    /// <summary>产品分组的展开状态键：带上客户名，避免不同客户下同名产品共用展开状态。</summary>
+    private static string ProductExpansionKey(string customer, string product) => "p:" + customer + "\u001f" + product;
+
     private void CaptureVmExpansion()
     {
         var dict = new Dictionary<string, bool>();
         foreach (var cust in Customers)
         {
-            dict["c:" + cust.Name] = cust.ExpandedByDefault;
+            dict[CustomerExpansionKey(cust.Name)] = cust.ExpandedByDefault;
             foreach (var prod in cust.Products)
             {
-                dict["p:" + prod.Name] = prod.ExpandedByDefault;
+                dict[ProductExpansionKey(cust.Name, prod.Name)] = prod.ExpandedByDefault;
                 foreach (var root in prod.Threads)
                     CaptureEmailExpansion(root, dict);
             }
@@ -1444,7 +1640,7 @@ public class MainViewModel : ViewModelBase
         {
             var customer = new CustomerGroupViewModel(cg.Key)
             {
-                ExpandedByDefault = _vmExpansion.TryGetValue("c:" + cg.Key, out var ce) ? ce : ExpandDepth >= 2
+                ExpandedByDefault = _vmExpansion.TryGetValue(CustomerExpansionKey(cg.Key), out var ce) ? ce : ExpandDepth >= 2
             };
             var productGroups = cg
                 .GroupBy(t => string.IsNullOrEmpty(t.Product) ? "未分类产品" : t.Product);
@@ -1460,7 +1656,7 @@ public class MainViewModel : ViewModelBase
             {
                 var product = new ProductGroupViewModel(pg.Key)
                 {
-                    ExpandedByDefault = _vmExpansion.TryGetValue("p:" + pg.Key, out var pe) ? pe : ExpandDepth >= 3
+                    ExpandedByDefault = _vmExpansion.TryGetValue(ProductExpansionKey(cg.Key, pg.Key), out var pe) ? pe : ExpandDepth >= 3
                 };
                 // 同一产品下的所有邮件树一律按最后更新时间倒序（与全局排序模式无关）
                 var orderedThreads = pg.OrderByDescending(t => t.LastActivity).ToList();
@@ -1481,13 +1677,13 @@ public class MainViewModel : ViewModelBase
                     if (!IsThreadInactive(t) || HasNewMail(t)) productAllClosed = false;
                 }
                 // 产品下所有线索都已结束 → 产品默认折叠（尊重用户手动展开）
-                if (productAllClosed && !_vmExpansion.ContainsKey("p:" + pg.Key))
+                if (productAllClosed && !_vmExpansion.ContainsKey(ProductExpansionKey(cg.Key, pg.Key)))
                     product.ExpandedByDefault = false;
                 customer.Products.Add(product);
                 if (!productAllClosed) customerAllClosed = false;
             }
             // 企业下所有产品都已结束 → 企业默认折叠（尊重用户手动展开）
-            if (customerAllClosed && !_vmExpansion.ContainsKey("c:" + cg.Key))
+            if (customerAllClosed && !_vmExpansion.ContainsKey(CustomerExpansionKey(cg.Key)))
                 customer.ExpandedByDefault = false;
             list.Add(customer);
         }
@@ -1581,6 +1777,9 @@ public class MainViewModel : ViewModelBase
         foreach (var cust in Customers.ToList())
             if (cust.Products.Count == 0) Customers.Remove(cust);
 
+        // 移除完成后重建索引，后面的插入/更新都用 O(1) 查找
+        RebuildRootIndex();
+
         // 2. 插入新线索 / 更新已有线索（只处理匹配当前全部过滤的线索）
         foreach (var t in newThreads)
         {
@@ -1595,6 +1794,9 @@ public class MainViewModel : ViewModelBase
                 UpdateExistingThread(existing, t, support, self);
         }
 
+        // 统一重排被改动的分组（替代每插入一条线索就 Remove/Insert 三层集合）
+        ResortDirtyGroups();
+
         // 2.5 “已忽略的邮件”大类：第 1 步只清理客户分组里的线索，不影响顶层忽略大类，
         //     这里按当前开关与最新忽略集合整体重建（忽略集合只由用户操作改变，同步不会增删，直接重建最稳妥）
         RebuildIgnoredGroup();
@@ -1602,6 +1804,10 @@ public class MainViewModel : ViewModelBase
         // 3. 恢复选中（节点可能被替换/移动，用稳定标识重新定位）
         RestoreSelectionAfterMerge(selEmailId, selThreadRootId);
         SelectionRestoredAfterMerge?.Invoke(); // 通知主窗口在 TreeView 中同步高亮选中
+
+        // 4. 客户 Logo：新出现的客户先恢复缓存，再后台补抓缺失的
+        ApplyKnownCompanyLogos();
+        QueueCompanyLogoRefresh();
     }
 
     /// <summary>合并后按稳定标识恢复选中：优先选中的邮件，其次选中的线索（根邮件）。</summary>
@@ -1667,15 +1873,31 @@ public class MainViewModel : ViewModelBase
         }
     }
 
-    /// <summary>在现有树中按根邮件 Id 查找线索根节点。</summary>
+    /// <summary>在现有树中按根邮件 Id 查找线索根节点（优先走 O(1) 索引，索引滞后时回退扫描并修复索引）。</summary>
     private EmailNodeViewModel? FindRootNode(long rootEmailId)
     {
+        if (rootEmailId <= 0) return null;
+        if (_rootIndex.TryGetValue(rootEmailId, out var loc) && loc.Root.IsRoot && loc.Root.Email.Id == rootEmailId)
+            return loc.Root;
         foreach (var cust in Customers)
             foreach (var prod in cust.Products)
                 foreach (var root in prod.Threads)
                     if (root.IsRoot && root.Email.Id == rootEmailId)
+                    {
+                        _rootIndex[rootEmailId] = new RootLocation(cust, prod, root);
                         return root;
+                    }
         return null;
+    }
+
+    /// <summary>重建 根邮件 Id → 分组/节点 索引。</summary>
+    private void RebuildRootIndex()
+    {
+        _rootIndex.Clear();
+        foreach (var cust in Customers)
+            foreach (var prod in cust.Products)
+                foreach (var root in prod.Threads)
+                    if (root.IsRoot) _rootIndex[root.Email.Id] = new RootLocation(cust, prod, root);
     }
 
     /// <summary>把新线索插入正确分组（客户/产品分组不存在则创建，保持排序）。</summary>
@@ -1705,8 +1927,12 @@ public class MainViewModel : ViewModelBase
                 root.ExpandedByDefault = false;
             InsertThreadSorted(prod, root);
         }
-        // 新线索的 LastActivity 可能改变所属 产品/客户 分组的 Max(LastActivity) 排序
-        if (owner.Children.Count > 0) ReinsertThread(owner.Children[0]);
+        // 索引与三层分组重排统一推迟到 MergeThreads 末尾（ResortDirtyGroups）：
+        // 避免每插入一条线索就对 Threads/Products/Customers 做 Remove+Insert，产生成倍 CollectionChanged。
+        foreach (var root in owner.Children)
+            _rootIndex[root.Email.Id] = new RootLocation(cust, prod, root);
+        _dirtyCustomers.Add(cust);
+        _dirtyProducts.Add(prod);
     }
 
     /// <summary>已有线索邮件数变化：重建该线索子树并迁移展开状态（保留折叠层次）。</summary>
@@ -1728,28 +1954,80 @@ public class MainViewModel : ViewModelBase
             prod.Threads.Insert(idx, newRoot);
         prod.Threads.RemoveAt(idx + owner.Children.Count);
 
-        // 新邮件更新了 LastActivity：按时间重新排线索，并重排所属 产品/客户 分组（Max(LastActivity) 可能变化）
-        var firstRoot = owner.Children.FirstOrDefault();
-        if (firstRoot != null) ReinsertThread(firstRoot);
+        // 索引与三层分组重排统一推迟到 MergeThreads 末尾（ResortDirtyGroups）
+        var cust = FindCustomerOf(prod);
+        _rootIndex.Remove(existingRoot.Email.Id);
+        if (cust != null)
+        {
+            foreach (var newRoot in owner.Children)
+                _rootIndex[newRoot.Email.Id] = new RootLocation(cust, prod, newRoot);
+            _dirtyCustomers.Add(cust);
+        }
+        _dirtyProducts.Add(prod);
     }
 
     /// <summary>按 LastActivity 重新定位线索，并对其所属 产品/客户 分组按 Max(LastActivity) 重新排序。</summary>
     private void ReinsertThread(EmailNodeViewModel root)
     {
-        var prod = FindProductOf(root);
-        if (prod == null) return;
-        var cust = FindCustomerOf(prod);
-        // 线索在产品内按 LastActivity 倒序重排
-        prod.Threads.Remove(root);
-        InsertThreadSorted(prod, root);
-        // 产品在客户下按 Max(LastActivity) 重排
-        if (cust != null)
+        if (!_rootIndex.TryGetValue(root.Email.Id, out var loc))
         {
-            cust.Products.Remove(prod);
-            InsertProductSorted(cust, prod);
-            // 客户在顶层按 Max(LastActivity) 重排
-            Customers.Remove(cust);
-            InsertCustomerSorted(cust);
+            var prod = FindProductOf(root);
+            if (prod == null) return;
+            var cust = FindCustomerOf(prod);
+            if (cust == null) return;
+            loc = new RootLocation(cust, prod, root);
+            _rootIndex[root.Email.Id] = loc;
+        }
+        // 线索在产品内按 LastActivity 倒序重排（分组排序统一在 ResortDirtyGroups 里做）
+        loc.Product.Threads.Remove(root);
+        InsertThreadSorted(loc.Product, root);
+        _dirtyProducts.Add(loc.Product);
+        _dirtyCustomers.Add(loc.Customer);
+    }
+
+    /// <summary>合并结束后统一重排被修改过的分组：只做 Move，避免每条线索都触发三层集合的 Remove/Insert。</summary>
+    private void ResortDirtyGroups()
+    {
+        foreach (var prod in _dirtyProducts)
+        {
+            if (!ContainsProduct(prod)) continue;
+            // 同一产品下的所有邮件树一律按最后更新时间倒序
+            var ordered = prod.Threads
+                .OrderByDescending(t => t.ThreadOwner.Thread.LastActivity)
+                .ToList();
+            Reorder(prod.Threads, ordered);
+        }
+        foreach (var cust in _dirtyCustomers)
+        {
+            if (!Customers.Contains(cust)) continue;
+            var ordered = _sortMode == TreeSortMode.Time
+                ? cust.Products.OrderByDescending(ProductMaxActivity).ToList()
+                : cust.Products.OrderBy(p => p.Name, StringComparer.Ordinal).ToList();
+            Reorder(cust.Products, ordered);
+        }
+        var customers = _sortMode == TreeSortMode.Time
+            ? Customers.OrderByDescending(CustomerMaxActivity).ToList()
+            : Customers.OrderBy(c => c.Name, StringComparer.Ordinal).ToList();
+        Reorder(Customers, customers);
+        _dirtyProducts.Clear();
+        _dirtyCustomers.Clear();
+    }
+
+    private bool ContainsProduct(ProductGroupViewModel prod)
+    {
+        foreach (var cust in Customers)
+            if (cust.Products.Contains(prod)) return true;
+        return false;
+    }
+
+    /// <summary>把集合原地移到目标顺序（仅对错位的元素 Move，尽量少发 CollectionChanged）。</summary>
+    private static void Reorder<T>(ObservableCollection<T> collection, List<T> desired)
+    {
+        for (int i = 0; i < desired.Count; i++)
+        {
+            if (i < collection.Count && ReferenceEquals(collection[i], desired[i])) continue;
+            int oldIndex = collection.IndexOf(desired[i]);
+            if (oldIndex >= 0 && oldIndex != i) collection.Move(oldIndex, i);
         }
     }
 

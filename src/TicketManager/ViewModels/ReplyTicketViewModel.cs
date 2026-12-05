@@ -53,13 +53,16 @@ public class ReplyTicketViewModel : ViewModelBase
     }
     private ReplyRecipient? _selectedRecipient;
 
-    /// <summary>默认抄送邮箱 = 其余所有收件人候选 + 自动抄送的原邮件相关方，统一提纯去重，用逗号连接
-    /// （Zoho 发信接口只接受逗号分隔，分号会报“收件人地址中含有特殊字符”）。</summary>
-    public string CcEmails => string.Join(",", Recipients
-        .Where(r => !ReferenceEquals(r, SelectedRecipient))
-        .Select(r => WorkflowService.ExtractEmail(r.Email))
-        .Concat(_autoCc.Select(WorkflowService.ExtractEmail))
-        .Where(e => e.Length > 0)
+    /// <summary>默认抄送邮箱 = **被回复邮件里的相关方**（收件人/抄送，去掉发件人与本人），统一提纯去重，用逗号连接
+    /// （Zoho 发信接口只接受逗号分隔，分号会报“收件人地址中含有特殊字符”）。
+    /// 注意：不能把“其余收件人候选”也塞进抄送——候选里既有全部关注客服邮箱、也有该企业学到的全部联系人，
+    /// 其中绝大多数根本没在这条线索里出现过，回复时抄送栏会凭空冒出十几个人（工单 316724 即如此）。
+    /// 想让某个接口人知情，用“额外抄送”（同事候选 / 手工输入）显式加。</summary>
+    public string CcEmails => string.Join(",", _autoCc
+        .Select(WorkflowService.ExtractEmail)
+        .Where(e => e.Length > 0
+                    && !string.Equals(e, _selectedRecipient == null ? "" : WorkflowService.ExtractEmail(_selectedRecipient.Email),
+                                      StringComparison.OrdinalIgnoreCase))
         .Distinct(StringComparer.OrdinalIgnoreCase));
     public string CcDisplay => string.IsNullOrEmpty(CcEmails) ? "（无）" : CcEmails;
 
@@ -267,8 +270,8 @@ public class ReplyTicketViewModel : ViewModelBase
         }
         _autoCc.AddRange(autoCc); // 并入默认抄送（不写入“额外抄送”输入框）
 
-        SendCommand = new RelayCommand(async _ => await SendAsync(), _ => CanSend);
-        TranslateCommand = new RelayCommand(async _ => await TranslateAsync(), _ => !IsTranslating && !IsSending);
+        SendCommand = new AsyncRelayCommand(async _ => await SendAsync(), _ => CanSend);
+        TranslateCommand = new AsyncRelayCommand(async _ => await TranslateAsync(), _ => !IsTranslating && !IsSending);
 
         // 状态一变就立即让“发送/翻译”按钮重查可用性。
         // RelayCommand 的 CanExecuteChanged 挂的是 CommandManager.RequerySuggested，而它只在用户输入事件

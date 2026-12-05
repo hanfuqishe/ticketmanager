@@ -178,6 +178,23 @@ public static class SubjectParser
             RegexOptions.IgnoreCase | RegexOptions.Compiled),
         new(@"^(we\s+have\s+received\s+your|thank\s+you\s+for\s+contacting|this\s+is\s+an?\s+automated)",
             RegexOptions.IgnoreCase | RegexOptions.Compiled),
+        // 文件/日志上传回执：「Your file has been uploaded successfully」「File uploaded by customer」
+        new(@"^(your\s+|the\s+)?(file|files|log|logs|attachment|attachments|screenshot|screenshots|document|documents|image|images)\s+(has|have|was|were|is|are)?\s*(been\s+)?(uploaded|attached|submitted|added|received|sent)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled),
+        new(@"^(new\s+)?(file|files|log|logs|attachment|attachments)\s+(uploaded|added|received)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled),
+        new(@"^(upload\s+(complete|completed|successful|succeeded|done))",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled),
+        // 中文回执：「日志已上传」「您上传的文件已收到」「客户已上传日志文件」
+        // 整句锚定，避免把「日志上传失败，提示权限不足」这类真实标题误判成回执
+        new(@"^(日志|附件|文件|资料|截图|图片|数据|日志文件)\s*(已|已经)\s*(上传|提交|发送|添加|收到)(完成|成功|完毕)?\s*[。.!！]?\s*$",
+            RegexOptions.Compiled),
+        new(@"^(日志|附件|文件|资料|截图|图片|数据|日志文件)\s*(上传|提交|发送|添加)\s*(完成|成功|完毕)\s*[。.!！]?\s*$",
+            RegexOptions.Compiled),
+        new(@"^(您|你|客户)?\s*的?\s*(日志|附件|文件|资料|截图|图片|数据|日志文件)\s*(已|已经|成功)\s*(上传|提交|发送|收到)(完成|成功)?\s*[。.!！]?\s*$",
+            RegexOptions.Compiled),
+        new(@"^(您|你|客户)\s*(已|已经)?\s*(上传|提交|发送)(了)?\s*(日志|附件|文件|资料|截图|图片|数据)(文件)?\s*[。.!！]?\s*$",
+            RegexOptions.Compiled),
     };
 
     /// <summary>是否“工单受理/关闭”类自动通知的主题（回执）。它不是线索标题。</summary>

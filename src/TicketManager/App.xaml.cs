@@ -64,7 +64,7 @@ public partial class App : Application
         }
 
         ArchiveOversizedLog(); // 历史遗留的超大日志先归档，避免继续往同一个文件追加
-
+        CleanupStaleOldLog();  // 旧版归档逻辑会留下数百 MB 的 error.old.log，启动时清掉
         base.OnStartup(e);
         AppDomain.CurrentDomain.UnhandledException += (_, args) =>
             Log("AppDomain", args.ExceptionObject as Exception ?? new Exception(args.ExceptionObject.ToString()));
@@ -88,8 +88,13 @@ public partial class App : Application
         }
         catch (Exception ex)
         {
+            // 启动阶段失败必须显式提示并退出：全局 DispatcherUnhandledException 会把异常标记为已处理，
+            // 直接 rethrow 会留下“进程还活着但没有主窗口”的僵尸实例（用户看不到任何反馈）。
             Log("Startup", ex);
-            throw;
+            MessageBox.Show(
+                $"程序启动失败：{ex.Message}\n\n日志位置：{LogPath}",
+                "工单邮件管理器", MessageBoxButton.OK, MessageBoxImage.Error);
+            Shutdown(1);
         }
     }
 
@@ -198,6 +203,18 @@ public partial class App : Application
             File.Move(LogPath, archive);
         }
         catch { /* 归档失败不影响启动 */ }
+    }
+
+    /// <summary>旧版本的归档逻辑可能留下数百 MB 的 error.old.log（之后再也不参与轮转）。
+    /// 正常轮转的归档都远小于 20MB，超过就说明是遗留垃圾，直接删除。</summary>
+    private static void CleanupStaleOldLog()
+    {
+        try
+        {
+            var archive = new FileInfo(Path.Combine(Path.GetDirectoryName(LogPath)!, "error.old.log"));
+            if (archive.Exists && archive.Length > 20L * 1024 * 1024) archive.Delete();
+        }
+        catch { /* 清理失败不影响启动 */ }
     }
 
     protected override void OnExit(ExitEventArgs e)

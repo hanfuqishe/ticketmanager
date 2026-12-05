@@ -159,7 +159,7 @@ public class SubmitTicketViewModel : ViewModelBase
         _signatures = workflow.LoadSignatures();
         SignatureNames = _signatures.Select(s => s.Name).ToList();
         SelectedSignature = SignatureNames.FirstOrDefault() ?? "";
-        SendCommand = new RelayCommand(async _ => await SendAsync(), _ => CanSend);
+        SendCommand = new AsyncRelayCommand(async _ => await SendAsync(), _ => CanSend);
 
         // 状态一变就立即让“发送”按钮重查可用性（同 ReplyTicketViewModel：
         // RequerySuggested 只在用户输入事件后才重查，异步发送结束/恢复后按钮会保持旧状态）

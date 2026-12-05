@@ -39,6 +39,7 @@ public class AppConfig
     public bool EnableAiTitle { get; set; } = true;
     public bool EnableAiStatus { get; set; } = true;
     public bool EnableAiMeta { get; set; } = true; // 主题未按约定标注产品/客户时，用 AI 分析补齐
+    public bool AutoCompanyLogo { get; set; } = true; // 自动联网获取客户 Logo（AI 推断官网域名 + 官网 favicon，本地缩放缓存）
 
     // ===== 代理 =====
     public bool UseProxy { get; set; }

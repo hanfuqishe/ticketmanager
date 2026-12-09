@@ -1,6 +1,11 @@
 # TicketManager 任务清单
 
 ## 已完成（归档）
+- ✅ 提新工单窗口「发送」按钮一直灰：`AsyncRelayCommand.CanExecuteChanged` 原来是普通事件且从不触发，
+  已改为转发 WPF `CommandManager.RequerySuggested`（与 `RelayCommand` 一致），`RaiseCanExecuteChanged`
+  改为 `CommandManager.InvalidateRequerySuggested()`；顺带修 `DatabaseService.GetEnterpriseAddresses/
+  GetAllAddressColumns` 在结果集为 0 行时 Dapper 按 `byte[]` 推断构造器抛 InvalidOperationException 的问题
+  （改为手写映射）。验证：填「故障现象」后发送按钮立即由灰变可点；版本 1.0.19 已打包安装。
 - ✅ 「日志已上传」类线索的英文真实标题自动翻成中文：`WorkflowService.TranslateNoticeTitlesAsync`
     （首封为回执的线索按主题规则/回执正文定出真实标题，英文则调 AI 翻译并回写首封 AiTitle），
     新增 `TitleTranslations` 表缓存“英文标题→中文译名”，同一标题只调一次 AI；加载路径 `ApplyNoticeTitles`

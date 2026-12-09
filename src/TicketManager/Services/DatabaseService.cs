@@ -466,24 +466,34 @@ public class DatabaseService : IDisposable
     {
         if (string.IsNullOrWhiteSpace(enterprise)) return new List<AddressColumns>();
         using var conn = Open();
-        return conn.Query<AddressColumns>("""
+        // 不做 Query<AddressColumns>：结果集为 0 行时 Microsoft.Data.Sqlite 报不出列类型，
+        // Dapper 会按 byte[] 推断并建出一个不存在对应的构造器，抛 InvalidOperationException。
+        var rows = conn.Query("""
             SELECT IFNULL(FromAddress,'') AS FromAddress,
                    IFNULL(ToAddresses,'') AS ToAddresses,
                    IFNULL(CcAddresses,'') AS CcAddresses
             FROM Emails WHERE Enterprise = @e COLLATE NOCASE
-            """, new { e = enterprise }).ToList();
+            """, new { e = enterprise });
+        var list = new List<AddressColumns>();
+        foreach (var row in rows)
+            list.Add(new AddressColumns((string)row.FromAddress, (string)row.ToAddresses, (string)row.CcAddresses));
+        return list;
     }
 
     /// <summary>全库邮件的收发/抄送地址（只取三列）：给“我方同事”候选用。</summary>
     public List<AddressColumns> GetAllAddressColumns()
     {
         using var conn = Open();
-        return conn.Query<AddressColumns>("""
+        var rows = conn.Query("""
             SELECT IFNULL(FromAddress,'') AS FromAddress,
                    IFNULL(ToAddresses,'') AS ToAddresses,
                    IFNULL(CcAddresses,'') AS CcAddresses
             FROM Emails
-            """).ToList();
+            """);
+        var list = new List<AddressColumns>();
+        foreach (var row in rows)
+            list.Add(new AddressColumns((string)row.FromAddress, (string)row.ToAddresses, (string)row.CcAddresses));
+        return list;
     }
 
     /// <summary>主题 + 已存产品（只取两列）：给“产品候选”用（需要重新解析主题里的产品标签）。</summary>

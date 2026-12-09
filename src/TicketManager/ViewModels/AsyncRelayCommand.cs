@@ -25,7 +25,15 @@ public sealed class AsyncRelayCommand : ICommand
     {
     }
 
-    public event EventHandler? CanExecuteChanged;
+    /// <summary>
+    /// 转发到 WPF 的 CommandManager：Button 只认它的 RequerySuggested 来重查 CanExecute。
+    /// 之前这里是普通事件且从不触发，导致“发送”按钮在输入框填满后仍一直灰着。
+    /// </summary>
+    public event EventHandler? CanExecuteChanged
+    {
+        add => CommandManager.RequerySuggested += value;
+        remove => CommandManager.RequerySuggested -= value;
+    }
 
     public bool CanExecute(object? parameter) => !_isExecuting && (_canExecute?.Invoke(parameter) ?? true);
 
@@ -49,5 +57,5 @@ public sealed class AsyncRelayCommand : ICommand
         }
     }
 
-    public void RaiseCanExecuteChanged() => CanExecuteChanged?.Invoke(this, EventArgs.Empty);
+    public void RaiseCanExecuteChanged() => CommandManager.InvalidateRequerySuggested();
 }

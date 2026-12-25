@@ -86,6 +86,14 @@ public class EmailNodeViewModel : ViewModelBase
     /// <summary>是否为线程根邮件（第 0 层）。</summary>
     public bool IsRoot => Depth == 0;
 
+    private string _groupPrefix = "";
+    /// <summary>平铺模式下显示在标题前的“公司 · 产品 · ”前缀；树形模式为空字符串。</summary>
+    public string GroupPrefix
+    {
+        get => _groupPrefix;
+        set => Set(ref _groupPrefix, value);
+    }
+
     /// <summary>本邮件是否为最近同步新增（用于高亮与跳转）。</summary>
     public bool IsNew => Email.IsNew;
 
@@ -148,8 +156,17 @@ public class EmailNodeViewModel : ViewModelBase
     /// <summary>状态徽章颜色（仅根邮件）。</summary>
     public Brush StatusBrush => IsRoot ? ThreadOwner.StatusBrush : Brushes.Transparent;
 
-    /// <summary>AI 总结文字颜色：与线索状态色对齐（仅根邮件）。</summary>
-    public Brush SummaryBrush => IsRoot ? ThreadOwner.StatusBrush : Brushes.Transparent;
+    /// <summary>总结文字固定深灰，不随线索状态变色（仅根邮件）。</summary>
+    private static readonly Brush SummaryGrayBrush = CreateSummaryGrayBrush();
+
+    private static Brush CreateSummaryGrayBrush()
+    {
+        var brush = new SolidColorBrush(Color.FromRgb(0x55, 0x55, 0x55));
+        brush.Freeze();
+        return brush;
+    }
+
+    public Brush SummaryBrush => IsRoot ? SummaryGrayBrush : Brushes.Transparent;
 
     /// <summary>工单号前缀（仅根邮件）：如 [308843]。</summary>
     public string TicketPrefix =>

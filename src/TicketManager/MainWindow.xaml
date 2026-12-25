@@ -445,9 +445,10 @@
                             <TextBlock TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" Margin="4,0,0,0"
                                        FontWeight="{Binding TitleWeight}">
                                 <Run Text="{Binding Badge, Mode=OneWay}" Foreground="#2b7de9" FontWeight="Bold"/>
+                                <Run Text="{Binding GroupPrefix, Mode=OneWay}" Foreground="#3D6B8E" FontWeight="SemiBold" FontSize="12"/>
                                 <Run Text="{Binding Title, Mode=OneWay}" Foreground="#202020"/>
-                                <Run Text="{Binding SummaryPrefix, Mode=OneWay}" Foreground="{Binding SummaryBrush}" FontWeight="SemiBold"/>
-                                <Run Text="{Binding Summary, Mode=OneWay}" Foreground="{Binding SummaryBrush}"/>
+                                <Run Text="{Binding SummaryPrefix, Mode=OneWay}" Foreground="{Binding SummaryBrush}" FontWeight="SemiBold" FontSize="12"/>
+                                <Run Text="{Binding Summary, Mode=OneWay}" Foreground="{Binding SummaryBrush}" FontSize="12"/>
                             </TextBlock>
                         </StackPanel>
                     </DockPanel>
@@ -542,6 +543,11 @@
                         <Path Data="{StaticResource IconCheck}" Fill="#43A047" Width="15" Height="15" Stretch="Uniform"/>
                     </MenuItem.Icon>
                 </MenuItem>
+                <MenuItem Header="平铺显示线索（线索为一级，展开显示邮件）" IsCheckable="True" IsChecked="{Binding FlatThreadMode, Mode=TwoWay}">
+                    <MenuItem.Icon>
+                        <Path Data="{StaticResource IconCheck}" Fill="#2B7DE9" Width="15" Height="15" Stretch="Uniform"/>
+                    </MenuItem.Icon>
+                </MenuItem>
                 <Separator/>
                 <!-- 过滤：仅新邮件 / 仅星标 / 清除检索 -->
                 <MenuItem Header="仅显示新邮件" IsCheckable="True" IsChecked="{Binding NewMailOnly}">
@@ -612,7 +618,8 @@
                 <Path Data="{StaticResource IconSearch}" Fill="#757575" Width="15" Height="15" Stretch="Uniform" VerticalAlignment="Center"/>
                 <TextBox x:Name="SearchBox" Width="190" Margin="6,0,0,0" Padding="4" VerticalAlignment="Center"
                          Text="{Binding SearchText, UpdateSourceTrigger=PropertyChanged}"
-                         ToolTip="按工单号或邮件主题检索，留空显示全部"/>
+                         PreviewKeyDown="SearchBox_PreviewKeyDown"
+                         ToolTip="按工单号或邮件主题检索，留空显示全部；按 Esc 清空"/>
                 <Button Content="✕" Width="24" Padding="0" Margin="4,0,0,0"
                         VerticalAlignment="Center" ToolTip="清除检索" Click="ClearSearch_Click"
                         Style="{StaticResource ToolbarButtonStyle}"/>

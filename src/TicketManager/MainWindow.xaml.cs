@@ -30,6 +30,9 @@ public partial class MainWindow : Window
     private int _lastBadgeCount = -1;
     private IntPtr _trayBadgeHIcon; // 当前角标图标的句柄（需 DestroyIcon 释放）
     private bool _trayHintShown;
+    // 两种组织模式的树顶层数据源：树形=客户/产品/线索，平铺=线索一级（标题前带“公司 · 产品”）
+    private System.Windows.Data.CompositeCollection? _treeItems;
+    private System.Windows.Data.CompositeCollection? _flatItems;
 
     // “忽略此邮件”/“重新纳入分析”共用菜单项的两种状态图标：
     // 忽略 = 眼睛划掉（红）；重新纳入分析 = 眼睛+加号（绿，恢复关注语义）
@@ -49,16 +52,26 @@ public partial class MainWindow : Window
         // 必须在 DataContext 就绪后于代码中构建 CompositeCollection 并直接赋集合引用：
         // XAML 内联绑定时 InitializeComponent 阶段 DataContext 尚为 null，CollectionContainer 绑定会失效，
         // 表现为整棵客户树空白。代码中构建则两集合的增删各自实时反映，且不受绑定时机影响。
-        var treeItems = new System.Windows.Data.CompositeCollection();
-        treeItems.Add(new System.Windows.Data.CollectionContainer { Collection = _vm.Customers });
-        treeItems.Add(new System.Windows.Data.CollectionContainer { Collection = _vm.IgnoredGroups });
-        TreeView.ItemsSource = treeItems;
+        _treeItems = new System.Windows.Data.CompositeCollection();
+        _treeItems.Add(new System.Windows.Data.CollectionContainer { Collection = _vm.Customers });
+        _treeItems.Add(new System.Windows.Data.CollectionContainer { Collection = _vm.IgnoredGroups });
+        _flatItems = new System.Windows.Data.CompositeCollection();
+        _flatItems.Add(new System.Windows.Data.CollectionContainer { Collection = _vm.FlatThreads });
+        _flatItems.Add(new System.Windows.Data.CollectionContainer { Collection = _vm.IgnoredGroups });
+        TreeView.ItemsSource = _treeItems;
         _vm.Load();
+        TreeView.ItemsSource = _vm.FlatThreadMode ? _flatItems : _treeItems; // 恢复上次的平铺/树形模式
         SetupTray();
         _vm.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName is nameof(MainViewModel.EmailBodyDisplay) or nameof(MainViewModel.SelectedEmailBody))
                 RenderEmailBody();
+            else if (e.PropertyName == nameof(MainViewModel.FlatThreadMode))
+            {
+                // 切换组织模式：换顶层数据源，并在容器生成后恢复选中项
+                TreeView.ItemsSource = _vm.FlatThreadMode ? _flatItems : _treeItems;
+                RestoreSelectionInTree();
+            }
         };
         _vm.JumpToNewMailRequested += JumpNewMail;
         _vm.SelectionRestoredAfterMerge += RestoreSelectionInTree;
@@ -519,6 +532,7 @@ public partial class MainWindow : Window
     /// <summary>返回包含指定线程 Id 的产品分组内的全部线索根节点（用于 Shift 范围选择）。</summary>
     private List<EmailNodeViewModel> SiblingRoots(long threadId)
     {
+        if (_vm.FlatThreadMode) return _vm.FlatThreads.ToList(); // 平铺模式：全部线索一级排列，范围为整个平铺列表
         foreach (var cust in _vm.Customers)
             foreach (var prod in cust.Products)
                 if (prod.Threads.Any(t => t.Email.ThreadId == threadId))
@@ -954,6 +968,14 @@ public partial class MainWindow : Window
     private void ClearSearch_Click(object sender, RoutedEventArgs e)
     {
         _vm.SearchText = "";
+    }
+
+    /// <summary>检索框中按 Esc：清空检索内容并停留在检索框，便于重新输入。</summary>
+    private void SearchBox_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key != System.Windows.Input.Key.Escape) return;
+        e.Handled = true;
+        if (!string.IsNullOrEmpty(_vm.SearchText)) _vm.SearchText = "";
     }
 
     /// <summary>菜单“检索…”：聚焦按键栏的检索框并全选，便于直接输入关键字。</summary>
@@ -1549,10 +1571,17 @@ public partial class MainWindow : Window
     private List<EmailNodeViewModel> CollectNewMailNodes()
     {
         var list = new List<EmailNodeViewModel>();
-        foreach (var cust in _vm.Customers)
-            foreach (var prod in cust.Products)
-                foreach (var root in prod.Threads)
-                    CollectNew(root, list);
+        if (_vm.FlatThreadMode)
+        {
+            foreach (var root in _vm.FlatThreads) CollectNew(root, list);
+        }
+        else
+        {
+            foreach (var cust in _vm.Customers)
+                foreach (var prod in cust.Products)
+                    foreach (var root in prod.Threads)
+                        CollectNew(root, list);
+        }
         return list;
     }
 

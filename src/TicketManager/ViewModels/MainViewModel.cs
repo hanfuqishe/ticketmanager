@@ -50,6 +50,25 @@ public class MainViewModel : ViewModelBase
     private ObservableCollection<IgnoredGroupViewModel> _ignoredGroups = new();
     public ObservableCollection<IgnoredGroupViewModel> IgnoredGroups => _ignoredGroups;
 
+    /// <summary>平铺线索模式下的根节点集合（按线索最后更新时间/所选排序排列；与树形模式共用同一批节点对象）。</summary>
+    private ObservableCollection<EmailNodeViewModel> _flatThreads = new();
+    public ObservableCollection<EmailNodeViewModel> FlatThreads => _flatThreads;
+
+    private bool _flatThreadMode;
+    /// <summary>线索组织模式：false=树形（客户→产品→线索）；true=平铺（线索为一级，展开即邮件；标题前加“公司 · 产品”）。</summary>
+    public bool FlatThreadMode
+    {
+        get => _flatThreadMode;
+        set
+        {
+            if (_flatThreadMode == value) return;
+            _flatThreadMode = value;
+            _workflow.SetFlatThreadMode(value);
+            RebuildTree();
+            OnPropertyChanged();
+        }
+    }
+
     /// <summary>重建客户分组集合。必须在原集合实例上 Clear+Add（而非替换引用）：
     /// 树的 ItemsSource 是 CompositeCollection 中的 CollectionContainer，它持有的是本集合实例的固定引用，
     /// 替换引用（new ObservableCollection）会使其永远看不到新数据（树空白）。同批次内 Clear+Add 一起执行，
@@ -757,6 +776,7 @@ public class MainViewModel : ViewModelBase
             // 4) 按 LastActivity 重排线索与分组顺序
             ReinsertThread(node);
         }
+        RefreshFlatView();
 
         // 恢复选中与多选高亮（节点已被移动，用稳定 Id 重新定位）
         if (selEmailId > 0 && FindEmailNodeById(selEmailId) is { } en)
@@ -908,6 +928,7 @@ public class MainViewModel : ViewModelBase
     {
         _workflow.LoadConfig(); // 确保配置已加载（发件人配色需要客服邮箱与自身邮箱）
         _expandDepth = _workflow.GetExpandDepth(); // 恢复上次的“展开层次”设置
+        _flatThreadMode = _workflow.GetFlatThreadMode(); // 恢复上次的“平铺线索模式”设置
         _threads = _workflow.LoadThreads();
         RebuildTree();
         ApplyKnownCompanyLogos();
@@ -1690,6 +1711,54 @@ public class MainViewModel : ViewModelBase
         // “显示被忽略的邮件”勾选且存在被忽略邮件时，在树最底部追加“已忽略的邮件”大类
         RebuildIgnoredGroup();
         ReplaceCustomers(list);
+        RefreshFlatView();
+    }
+
+    /// <summary>
+    /// 刷新平铺模式视图：给每个线索根节点设置/清空“公司 · 产品 · ”前缀，并在平铺模式下按当前排序模式
+    /// 重排 FlatThreads（树形模式只清空前缀）。采用最小化 Move/Insert/Remove 同步集合，
+    /// 尽量保留未变化项的 TreeViewItem（展开状态与滚动位置不丢）。
+    /// </summary>
+    private void RefreshFlatView()
+    {
+        var all = new List<(CustomerGroupViewModel C, ProductGroupViewModel P, EmailNodeViewModel R)>();
+        foreach (var cust in Customers)
+            foreach (var prod in cust.Products)
+                foreach (var root in prod.Threads)
+                {
+                    root.GroupPrefix = _flatThreadMode ? $"{cust.Name} · {prod.Name} · " : "";
+                    all.Add((cust, prod, root));
+                }
+
+        var desired = new List<EmailNodeViewModel>();
+        if (_flatThreadMode)
+        {
+            IEnumerable<(CustomerGroupViewModel C, ProductGroupViewModel P, EmailNodeViewModel R)> ordered = _sortMode switch
+            {
+                TreeSortMode.Product => all.OrderBy(x => x.P.Name, StringComparer.Ordinal)
+                    .ThenByDescending(x => x.R.ThreadOwner.Thread.LastActivity),
+                TreeSortMode.Customer => all.OrderBy(x => x.C.Name, StringComparer.Ordinal)
+                    .ThenByDescending(x => x.R.ThreadOwner.Thread.LastActivity),
+                _ => all.OrderByDescending(x => x.R.ThreadOwner.Thread.LastActivity)
+            };
+            foreach (var x in ordered) desired.Add(x.R);
+        }
+
+        // 先移除不再显示的节点（被同步移除/过滤/线程重建后替换掉的旧节点）
+        var desiredSet = new HashSet<EmailNodeViewModel>(desired);
+        for (int i = _flatThreads.Count - 1; i >= 0; i--)
+            if (!desiredSet.Contains(_flatThreads[i])) _flatThreads.RemoveAt(i);
+
+        for (int i = 0; i < desired.Count; i++)
+        {
+            if (i >= _flatThreads.Count) { _flatThreads.Add(desired[i]); continue; }
+            if (ReferenceEquals(_flatThreads[i], desired[i])) continue;
+            int oldIndex = -1;
+            for (int j = i + 1; j < _flatThreads.Count; j++)
+                if (ReferenceEquals(_flatThreads[j], desired[i])) { oldIndex = j; break; }
+            if (oldIndex >= 0) _flatThreads.Move(oldIndex, i);
+            else _flatThreads.Insert(i, desired[i]);
+        }
     }
 
     /// <summary>重建“已忽略的邮件”顶层大类：按当前开关与最新忽略集合刷新，每封被忽略邮件直接挂在大类下。</summary>
@@ -1800,6 +1869,7 @@ public class MainViewModel : ViewModelBase
         // 2.5 “已忽略的邮件”大类：第 1 步只清理客户分组里的线索，不影响顶层忽略大类，
         //     这里按当前开关与最新忽略集合整体重建（忽略集合只由用户操作改变，同步不会增删，直接重建最稳妥）
         RebuildIgnoredGroup();
+        RefreshFlatView();
 
         // 3. 恢复选中（节点可能被替换/移动，用稳定标识重新定位）
         RestoreSelectionAfterMerge(selEmailId, selThreadRootId);

@@ -1495,6 +1495,12 @@ public class WorkflowService
     /// <summary>持久化“展开层次”设置（重启后保留）。</summary>
     public void SetExpandDepth(int depth) => _db.SetSetting("expand_depth", depth.ToString());
 
+    /// <summary>读取“平铺线索模式”设置：true=线索为一级平铺显示（默认 false=树形：客户→产品→线索）。</summary>
+    public bool GetFlatThreadMode() => _db.GetSetting("flat_thread_mode") == "1";
+
+    /// <summary>持久化“平铺线索模式”设置。</summary>
+    public void SetFlatThreadMode(bool flat) => _db.SetSetting("flat_thread_mode", flat ? "1" : "0");
+
     public List<TicketThread> LoadThreads()
     {
         // 每个线程的首封邮件始终保留原主题（对已保存的旧数据也立即生效）
